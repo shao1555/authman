@@ -1,5 +1,6 @@
 [tools]
 rust = "1.99.1"
+xcodegen = "2.46.0"
 
 [tasks.build]
 description = "Build the workspace"
@@ -39,3 +40,24 @@ run = "cargo run -q -- status"
 description = "authman logout --all --dry-run"
 dir = "{{config_root}}/core"
 run = "cargo run -q -- logout --all --dry-run"
+
+[tasks."macos:core"]
+description = "Build authman-ffi and generate the Swift bindings + xcframework"
+run = "apps/macos/scripts/build-core.sh"
+
+[tasks."macos:project"]
+description = "Generate AuthmanHelper.xcodeproj with XcodeGen"
+depends = ["macos:core"]
+dir = "{{config_root}}/apps/macos"
+run = "xcodegen generate --quiet"
+
+[tasks."macos:build"]
+description = "Build the macOS Helper App (apps/macos/build/.../authman.app)"
+depends = ["macos:project"]
+dir = "{{config_root}}/apps/macos"
+run = "xcodebuild -project AuthmanHelper.xcodeproj -scheme AuthmanHelper -configuration Release -derivedDataPath build -destination 'platform=macOS,arch=arm64' -quiet build"
+
+[tasks."macos:run"]
+description = "Build and launch the macOS Helper App"
+depends = ["macos:build"]
+run = "pkill -x authman || true; open apps/macos/build/Build/Products/Release/authman.app"

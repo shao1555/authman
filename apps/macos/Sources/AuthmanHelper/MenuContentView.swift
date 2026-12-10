@@ -1,0 +1,206 @@
+import AppKit
+import SwiftUI
+
+struct MenuContentView: View {
+    @Bindable var model: AppModel
+    @State private var showLoggedOut = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            header
+            Divider()
+            if model.reports.isEmpty {
+                Text(model.busyMessage ?? "Loading…")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 12)
+            } else {
+                sessions
+                loggedOutSection
+            }
+            results
+            Divider()
+            footer
+        }
+        .padding(12)
+        .frame(width: 380)
+        .task { await model.refresh() }
+    }
+
+    private var header: some View {
+        HStack {
+            Text("authman").font(.headline)
+            Spacer()
+            if let busy = model.busyMessage {
+                ProgressView().controlSize(.small)
+                Text(busy).font(.caption).foregroundStyle(.secondary)
+            } else if let updated = model.lastUpdated {
+                Text("Updated \(Format.relative(updated))").font(.caption).foregroundStyle(.secondary)
+            }
+            Button {
+                Task { await model.refresh() }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+            }
+            .buttonStyle(.borderless)
+            .help("Refresh (reads local files only)")
+            .disabled(model.isBusy)
+        }
+    }
+
+    @ViewBuilder
+    private var sessions: some View {
+        if model.withSessions.isEmpty {
+            Label("No login sessions", systemImage: "checkmark.seal")
+                .foregroundStyle(.secondary)
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(model.withSessions, id: \.id) { report in
+                        ProviderRow(report: report, disabled: model.isBusy) {
+                            logout([report.id])
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: 360)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder
+    private var loggedOutSection: some View {
+        if !model.loggedOut.isEmpty {
+            DisclosureGroup(isExpanded: $showLoggedOut) {
+                Text(model.loggedOut.map(\.id).joined(separator: ", "))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } label: {
+                Text("Logged out (\(model.loggedOut.count))").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var results: some View {
+        if let error = model.errorMessage {
+            Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red).font(.caption)
+        }
+        if !model.lastResults.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack {
+                    Text("Last logout").font(.caption.bold())
+                    Spacer()
+                    Button("Clear") { model.clearResults() }.buttonStyle(.borderless).font(.caption)
+                }
+                ForEach(model.lastResults, id: \.id) { r in
+                    HStack(spacing: 4) {
+                        Image(systemName: r.success ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                            .foregroundStyle(r.success ? .green : .orange)
+                        Text("\(r.id) → \(r.remaining.label)")
+                        if let failed = r.steps.first(where: { !$0.success }) {
+                            Text(failed.error ?? failed.exitCode.map { "exit \($0)" } ?? "failed")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .font(.caption)
+                }
+            }
+        }
+    }
+
+    private var footer: some View {
+        HStack {
+            Button("Log Out All…") {
+                logout([])
+            }
+            .disabled(model.isBusy || model.withSessions.isEmpty)
+            Button("Verify") {
+                Task { await model.refresh(verify: true) }
+            }
+            .help("Run each CLI's official status command (slower, uses the network)")
+            .disabled(model.isBusy)
+            Spacer()
+            Menu {
+                Toggle("Launch at Login", isOn: Binding(
+                    get: { model.launchAtLogin },
+                    set: { model.setLaunchAtLogin($0) }
+                ))
+                Divider()
+                Button("Quit authman") { NSApp.terminate(nil) }
+            } label: {
+                Image(systemName: "gearshape")
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+        }
+    }
+
+    /// Confirm with the planned commands, log out, and offer `--force-local`
+    /// if a session remains. `ids` empty means every provider with a session.
+    private func logout(_ ids: [String]) {
+        Task {
+            let plans = await model.plan(ids: ids)
+            guard !plans.isEmpty, Confirm.logout(plans: plans) else { return }
+            await model.logout(ids: ids, forceLocal: false)
+
+            let remaining = model.lastResults.filter { !$0.success }.map(\.id)
+            guard !remaining.isEmpty else { return }
+            let retry = await model.plan(ids: remaining)
+            if Confirm.forceLocal(plans: retry) {
+                await model.logout(ids: remaining, forceLocal: true)
+            }
+        }
+    }
+}
+
+struct ProviderRow: View {
+    let report: ProviderReport
+    let disabled: Bool
+    let onLogout: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Circle().fill(report.status.color).frame(width: 8, height: 8).padding(.top, 5)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(report.name).font(.body.weight(.medium))
+                    Text(report.status.label).font(.caption).foregroundStyle(report.status.color)
+                    if let verified = report.verified {
+                        Image(systemName: verified ? "checkmark.seal.fill" : "xmark.seal")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .help(verified ? "Confirmed by the CLI" : "The CLI reports no valid login")
+                    }
+                }
+                ForEach(Array(report.sessions.enumerated()), id: \.offset) { _, session in
+                    HStack(spacing: 4) {
+                        Text(session.summary.isEmpty ? "session" : session.summary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if let expires = session.expiresAt {
+                            Text(session.expired ? "expired \(Format.relative(expires))" : "expires \(Format.relative(expires))")
+                                .foregroundStyle(session.expired ? .secondary : .primary)
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(session.expired ? .secondary : .primary)
+                }
+                if let reason = report.reason {
+                    Text(reason).font(.caption).foregroundStyle(.red)
+                }
+                ForEach(report.notes, id: \.self) { note in
+                    Text(note).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 4)
+            if report.status != .unknown {
+                Button("Log Out", action: onLogout)
+                    .controlSize(.small)
+                    .disabled(disabled)
+            }
+        }
+    }
+}

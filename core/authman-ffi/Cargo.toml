@@ -1,0 +1,25 @@
+[package]
+name = "authman-ffi"
+description = "uniffi bindings of authman-core for the Helper Apps (ADR 0001)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["lib", "staticlib", "cdylib"]
+name = "authman_ffi"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+authman-core.workspace = true
+thiserror.workspace = true
+uniffi.workspace = true

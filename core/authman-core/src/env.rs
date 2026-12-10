@@ -11,7 +11,8 @@ pub struct Env {
     home: PathBuf,
     vars: HashMap<String, String>,
     path: Vec<PathBuf>,
-    now: DateTime<Utc>,
+    /// Fixed clock for tests; `None` reads the system clock on every call.
+    now: Option<DateTime<Utc>>,
 }
 
 impl Env {
@@ -21,12 +22,12 @@ impl Env {
             std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
         let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         let path = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
-        Self { home, vars, path, now: Utc::now() }
+        Self { home, vars, path, now: None }
     }
 
     /// An isolated environment for tests: no variables, empty `PATH`.
     pub fn for_home(home: impl Into<PathBuf>) -> Self {
-        Self { home: home.into(), vars: HashMap::new(), path: Vec::new(), now: Utc::now() }
+        Self { home: home.into(), vars: HashMap::new(), path: Vec::new(), now: None }
     }
 
     pub fn with_var(mut self, key: &str, value: &str) -> Self {
@@ -39,8 +40,19 @@ impl Env {
         self
     }
 
+    /// Append directories to `PATH`. GUI apps on macOS start with a minimal
+    /// `PATH`, so the Helper App passes the user's login-shell `PATH` here.
+    pub fn with_extra_path(mut self, dirs: impl IntoIterator<Item = PathBuf>) -> Self {
+        for d in dirs {
+            if !self.path.contains(&d) {
+                self.path.push(d);
+            }
+        }
+        self
+    }
+
     pub fn with_now(mut self, now: DateTime<Utc>) -> Self {
-        self.now = now;
+        self.now = Some(now);
         self
     }
 
@@ -49,7 +61,7 @@ impl Env {
     }
 
     pub fn now(&self) -> DateTime<Utc> {
-        self.now
+        self.now.unwrap_or_else(Utc::now)
     }
 
     /// A non-empty environment variable.

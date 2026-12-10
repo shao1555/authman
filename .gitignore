@@ -1,2 +1,5 @@
 /core/target/
 .DS_Store
+/apps/macos/Generated/
+/apps/macos/AuthmanHelper.xcodeproj/
+/apps/macos/build/
