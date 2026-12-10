@@ -108,6 +108,9 @@ fn forget_removes_a_target_or_a_provider() {
     populate(home.path());
     let app = app(home.path());
     seen(&app);
+    // Logged out first: a live session would be remembered again.
+    fs::remove_dir_all(home.path().join(".aws/sso")).unwrap();
+    fs::remove_file(home.path().join(".config/gh/hosts.yml")).unwrap();
 
     assert!(app.forget("aws", Some("prod")).unwrap());
     assert!(!app.forget("aws", Some("prod")).unwrap());
@@ -219,4 +222,46 @@ fn forget_on_an_expired_session_sticks() {
     write(home.path(), ".aws/sso/cache/a.json", &token("2030-01-01T00:00:00Z"));
     seen(&app);
     assert_eq!(app.known_logins().unwrap()[0].targets, ["dev"], "a new login is remembered");
+}
+
+/// The review's case: `--verify` reports npm expired (the registry rejects
+/// the token) while the token is still in `.npmrc`, so a passive scan sees a
+/// live session. Forget would be undone by the next scan, so it is refused
+/// until the user logs out, and `known_logins` says so for the menu.
+#[cfg(unix)]
+#[test]
+fn forget_is_refused_while_a_session_would_be_remembered_again() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    write(home.path(), ".npmrc", "//registry.npmjs.org/:_authToken=npm_SECRET\n");
+    let bin = home.path().join("bin");
+    write(&bin, "npm", "#!/bin/sh\nexit 1\n");
+    fs::set_permissions(bin.join("npm"), fs::Permissions::from_mode(0o755)).unwrap();
+    let app = Authman::with(Env::for_home(home.path()).with_path(vec![bin]), providers::builtin());
+
+    let reports = app.status(StatusOptions { verify: true });
+    let npm = reports.iter().find(|r| r.id == "npm").unwrap();
+    assert_eq!(npm.status, authman_core::Status::Expired);
+    assert!(npm.sessions.iter().all(|s| !s.expired), "only Verify says expired");
+    app.remember(&reports).unwrap();
+
+    let known = app.known_logins().unwrap();
+    assert!(known[0].signed_in);
+    assert_eq!(known[0].signed_in_targets, ["https://registry.npmjs.org/"]);
+
+    let err = app.forget("npm", None).unwrap_err();
+    assert!(err.contains("log out first"), "{err}");
+    let err = app.forget("npm", Some("https://registry.npmjs.org/")).unwrap_err();
+    assert!(err.contains("log out first"), "{err}");
+    seen(&app);
+    assert_eq!(app.known_logins().unwrap()[0].targets, ["https://registry.npmjs.org/"]);
+
+    // Logged out: the token is gone, so Forget sticks.
+    write(home.path(), ".npmrc", "");
+    let known = app.known_logins().unwrap();
+    assert!(!known[0].signed_in && known[0].signed_in_targets.is_empty());
+    assert!(app.forget("npm", None).unwrap());
+    seen(&app);
+    assert!(app.known_logins().unwrap().is_empty(), "added back after Forget");
 }

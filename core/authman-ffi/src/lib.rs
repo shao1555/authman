@@ -100,11 +100,23 @@ pub struct KnownLogin {
     pub target_kind: String,
     /// Empty: log in with the CLI's default.
     pub targets: Vec<String>,
+    /// Still logged in according to the local files: Forget the whole
+    /// provider is refused until it is logged out.
+    pub signed_in: bool,
+    /// Targets still logged in; Forget is refused for them.
+    pub signed_in_targets: Vec<String>,
 }
 
 impl From<core::KnownLogin> for KnownLogin {
     fn from(k: core::KnownLogin) -> Self {
-        Self { id: k.id, name: k.name, target_kind: k.target_kind, targets: k.targets }
+        Self {
+            id: k.id,
+            name: k.name,
+            target_kind: k.target_kind,
+            targets: k.targets,
+            signed_in: k.signed_in,
+            signed_in_targets: k.signed_in_targets,
+        }
     }
 }
 

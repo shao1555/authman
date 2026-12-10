@@ -255,34 +255,52 @@ struct LoginRow: View {
     let onLogin: (String?) -> Void
     let onForget: (String?) -> Void
 
+    /// Targets still logged in according to the local files would be
+    /// remembered again at the next refresh, so Forget is not offered for
+    /// them, nor for the whole provider while it is logged in (ADR 0005).
+    private var forgettable: [String] {
+        known.targets.filter { !known.signedInTargets.contains($0) }
+    }
+
     var body: some View {
         HStack(spacing: 8) {
             Circle().fill(Color.secondary).frame(width: 8, height: 8)
             Text(known.name)
             Spacer(minLength: 4)
             if known.targets.isEmpty {
-                Menu {
-                    Button("Forget \(known.name)") { onForget(nil) }
-                } label: {
-                    Text("Log In")
-                } primaryAction: {
-                    onLogin(nil)
+                if known.signedIn {
+                    Button("Log In") { onLogin(nil) }
+                        .controlSize(.small)
+                        .fixedSize()
+                        .disabled(disabled)
+                } else {
+                    Menu {
+                        Button("Forget \(known.name)") { onForget(nil) }
+                    } label: {
+                        Text("Log In")
+                    } primaryAction: {
+                        onLogin(nil)
+                    }
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(disabled)
                 }
-                .controlSize(.small)
-                .fixedSize()
-                .disabled(disabled)
             } else {
                 Menu("Log In") {
                     ForEach(known.targets, id: \.self) { target in
                         Button("\(known.targetKind): \(target)") { onLogin(target) }
                     }
-                    Divider()
-                    Menu("Forget") {
-                        ForEach(known.targets, id: \.self) { target in
-                            Button("\(known.targetKind): \(target)") { onForget(target) }
-                        }
+                    if !forgettable.isEmpty || !known.signedIn {
                         Divider()
-                        Button("All of \(known.name)") { onForget(nil) }
+                        Menu("Forget") {
+                            ForEach(forgettable, id: \.self) { target in
+                                Button("\(known.targetKind): \(target)") { onForget(target) }
+                            }
+                            if !known.signedIn {
+                                if !forgettable.isEmpty { Divider() }
+                                Button("All of \(known.name)") { onForget(nil) }
+                            }
+                        }
                     }
                 }
                 .controlSize(.small)

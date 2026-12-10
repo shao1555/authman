@@ -12,7 +12,7 @@ use wait_timeout::ChildExt;
 
 use crate::env::Env;
 use crate::known::{KnownLogins, valid_target};
-use crate::model::{CommandSpec, KnownLogin, LogoutPlan, LogoutResult, ProviderReport, Status, StepResult};
+use crate::model::{CommandSpec, KnownLogin, LogoutPlan, LogoutResult, ProviderReport, Session, Status, StepResult};
 use crate::provider::{Provider, VerifyCheck};
 use crate::providers;
 
@@ -217,18 +217,24 @@ impl Authman {
         KnownLogins::path(&self.env.state_dir())
     }
 
-    /// Remember the providers with live sessions in `reports`, and their
-    /// login targets. Only sessions found in local files count, not
+    /// The login targets of the live sessions in `sessions`, or `None` when
+    /// none is live. Only sessions found in local files count, not
     /// `--verify`, and expired ones do not: an expired session is not a new
-    /// login, so a target forgotten while it lingers stays forgotten. The
-    /// file is written only when something new was seen.
+    /// login.
+    fn live_targets(&self, p: &dyn Provider, sessions: &[Session]) -> Option<Vec<String>> {
+        let live: Vec<_> = sessions.iter().filter(|s| !s.expired).cloned().collect();
+        (!live.is_empty()).then(|| p.login_targets(&self.env, &live))
+    }
+
+    /// Remember the providers with live sessions in `reports`, and their
+    /// login targets (see `live_targets`). The file is written only when
+    /// something new was seen.
     pub fn remember(&self, reports: &[ProviderReport]) -> Result<(), String> {
         let seen: Vec<(&'static str, Vec<String>)> = reports
             .iter()
             .filter_map(|r| {
-                let live: Vec<_> = r.sessions.iter().filter(|s| !s.expired).cloned().collect();
                 let p = self.provider(&r.id)?;
-                (!live.is_empty()).then(|| (p.id(), p.login_targets(&self.env, &live)))
+                Some((p.id(), self.live_targets(p, &r.sessions)?))
             })
             .collect();
         if seen.is_empty() {
@@ -244,21 +250,31 @@ impl Authman {
         .map(|_| ())
     }
 
-    /// Logins authman has seen, in provider order.
+    /// Logins authman has seen, in provider order. Each is checked against
+    /// the local files: while a live session is there, the next status scan
+    /// would remember it again, so it cannot be forgotten (`signed_in`).
     pub fn known_logins(&self) -> Result<Vec<KnownLogin>, String> {
         let known = KnownLogins::load(&self.known_logins_path())?;
         Ok(self
             .providers()
             .filter_map(|p| {
                 let entry = known.get(p.id())?;
+                let live = self.local_live_targets(p);
                 Some(KnownLogin {
                     id: p.id().into(),
                     name: p.name().into(),
                     target_kind: p.login_target_kind().into(),
                     targets: entry.targets.iter().cloned().collect(),
+                    signed_in: live.is_some(),
+                    signed_in_targets: live.unwrap_or_default(),
                 })
             })
             .collect())
+    }
+
+    /// `live_targets` for the sessions in the provider's local files now.
+    fn local_live_targets(&self, p: &dyn Provider) -> Option<Vec<String>> {
+        self.live_targets(p, &p.detect(&self.env).ok()?.sessions)
     }
 
     /// The official login command for a remembered provider and target. Only
@@ -277,7 +293,24 @@ impl Authman {
     }
 
     /// Forget one remembered target, or the whole provider when `None`.
+    /// Refused while a live session for it is in the local files, because
+    /// the next status scan would remember it again: log out first.
     pub fn forget(&self, id: &str, target: Option<&str>) -> Result<bool, String> {
+        if let Some(p) = self.provider(id)
+            && let Some(live) = self.local_live_targets(p)
+        {
+            match target {
+                None => return Err(format!("{} is still logged in on this computer; log out first", p.name())),
+                Some(t) if live.iter().any(|l| l == t) => {
+                    return Err(format!(
+                        "{} {} `{t}` is still logged in on this computer; log out first",
+                        p.name(),
+                        p.login_target_kind().to_lowercase()
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
         KnownLogins::update(&self.known_logins_path(), |known| known.remove(id, target))
     }
 

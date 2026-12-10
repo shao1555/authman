@@ -183,4 +183,9 @@ pub struct KnownLogin {
     pub target_kind: String,
     /// Remembered targets. Empty: log in with the CLI's default.
     pub targets: Vec<String>,
+    /// A live session is in the local files, so the provider cannot be
+    /// forgotten as a whole until it is logged out.
+    pub signed_in: bool,
+    /// Targets of those live sessions; they cannot be forgotten either.
+    pub signed_in_targets: Vec<String>,
 }
