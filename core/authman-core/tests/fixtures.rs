@@ -317,3 +317,29 @@ fn logout_without_local_session_is_not_success() {
     assert!(!results[0].success());
     assert_eq!(results[0].skipped.as_deref(), Some(authman_core::engine::NO_SESSION));
 }
+
+/// CLIs run in a fresh, writable working directory that is removed
+/// afterwards, not in authman's own. The Helper App's working directory is
+/// `/`, where firebase-tools fails to create `firebase-debug.log` and exits
+/// before logging out.
+#[cfg(unix)]
+#[test]
+fn commands_run_in_a_private_scratch_directory() {
+    let home = tempfile::tempdir().unwrap();
+    write(home.path(), ".config/configstore/firebase-tools.json", r#"{"user":{"email":"a@example.com"}}"#);
+    let bin = home.path().join("bin");
+    let record = home.path().join("cwd.txt");
+    script(
+        &bin,
+        "firebase",
+        &format!("#!/bin/sh\necho debug > firebase-debug.log || exit 1\npwd -P > '{}'\nexit 0\n", record.display()),
+    );
+    let app = Authman::with(Env::for_home(home.path()).with_path(vec![bin]), providers::builtin());
+    let plans = app.plan_logout(&["firebase".into()]).unwrap();
+    let results = app.execute_logout(&plans, authman_core::LogoutOptions::default());
+    assert!(results[0].steps[0].success, "{:?}", results[0].steps);
+
+    let cwd = std::path::PathBuf::from(fs::read_to_string(&record).unwrap().trim());
+    assert_ne!(cwd, std::env::current_dir().unwrap().canonicalize().unwrap());
+    assert!(!cwd.exists(), "{} was not removed", cwd.display());
+}

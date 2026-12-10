@@ -1,7 +1,7 @@
 //! Runs detection, `--verify` and logout across providers.
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 #[cfg(not(unix))]
 use std::sync::mpsc;
@@ -301,6 +301,12 @@ impl Authman {
         if let Ok(path) = std::env::join_paths(self.env.search_path()) {
             command.env("PATH", path);
         }
+        // A fresh working directory, removed when `scratch` drops: GUI apps run
+        // in `/`, where CLIs that write a log to their working directory fail
+        // (firebase-tools), and a project directory could change what a CLI
+        // does (`.npmrc`, `.firebaserc`).
+        let scratch = ScratchDir::new();
+        command.current_dir(scratch.as_ref().map_or(self.env.home(), |d| d.path()));
         let mut child = command
             .args(&cmd.args)
             .stdin(Stdio::null())
@@ -309,7 +315,35 @@ impl Authman {
             .spawn()
             .map_err(|e| format!("failed to start: {}", e.kind()))?;
 
-        wait_and_peek(&mut child, timeout)
+        let result = wait_and_peek(&mut child, timeout);
+        drop(scratch);
+        result
+    }
+}
+
+/// An empty directory only the user can access, deleted on drop.
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new() -> Option<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = format!("authman-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let path = std::env::temp_dir().join(name);
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&path).ok().map(|_| Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
