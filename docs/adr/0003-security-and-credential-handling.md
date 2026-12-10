@@ -19,6 +19,7 @@ Date: 2026-12-10 / Status: Accepted
 |---|---|---|
 | Each CLI's local credential files / caches | Read by `authman-core` to determine status (metadata extraction only) | Token values are discarded immediately, even in memory, and never appear in logs, JSON or the UI |
 | OS keychain / Credential Manager | Through the official CLI commands, or an existence check only | Secret values are not retrieved, as a rule |
+| Keychain items' access control (ADR 0009) | Read through the Security framework by `authman audit --keychain`: trusted applications and partitions, never `kSecReturnData` | Service, account, trusted tools and keychain path only |
 | Each CLI's official `logout` / `revoke` commands | Run by `authman` as child processes (only when `logout` is explicitly run) | Only the command run, its exit code and success are recorded (raw output is suppressed by default, as stdout may contain tokens) |
 | `known-logins.json` (ADR 0005) | Written by `authman-core` when a login is seen; mode `0600` | Provider ids and login targets (profile, host, registry) only: no account names, URLs of SSO portals or tokens |
 | File deletion with `--force-local` | Only with the explicit option, limited to the token files the provider defines | Only the paths of the deleted files are shown (can be checked in advance with `--dry-run`) |

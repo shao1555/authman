@@ -12,6 +12,7 @@ repository = "https://github.com/shao1555/authman"
 authman-core = { path = "authman-core" }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
 clap = { version = "4", features = ["derive"] }
+core-foundation = "0.10"
 libc = "0.2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

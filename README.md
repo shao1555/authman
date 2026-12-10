@@ -24,8 +24,15 @@ authman logout aws --force-local  # if a session remains after the official comm
 authman login                     # list the logins authman has seen (profiles, hosts, registries)
 authman login aws dev             # log in again: runs `aws sso login --profile dev` here
 
+authman audit                     # credentials other programs can read without asking you
+authman audit --keychain          # macOS: only Keychain items
+
 authman providers                 # supported providers
 ```
+
+`authman audit --keychain` lists Keychain password items that other programs can read without asking you.
+They trust `/usr/bin/security`, an interpreter such as Python or `node`, or a credential helper that hands them out.
+Only each item's access control is read, never its value ([ADR 0009](docs/adr/0009-keychain-items-any-process-can-read.md)).
 
 ## macOS menu bar app
 

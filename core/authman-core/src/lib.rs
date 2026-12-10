@@ -3,6 +3,7 @@
 
 pub mod engine;
 pub mod env;
+pub mod keychain;
 mod known;
 pub mod model;
 pub mod provider;
