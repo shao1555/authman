@@ -1,0 +1,41 @@
+[tools]
+rust = "1.99.1"
+
+[tasks.build]
+description = "Build the workspace"
+dir = "{{config_root}}/core"
+run = "cargo build"
+
+[tasks.test]
+description = "Run all tests"
+dir = "{{config_root}}/core"
+run = "cargo test"
+
+[tasks.fmt]
+description = "Format the code"
+dir = "{{config_root}}/core"
+run = "cargo fmt"
+
+[tasks.lint]
+description = "Check formatting and run clippy"
+dir = "{{config_root}}/core"
+run = ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings"]
+
+[tasks.check]
+description = "Lint and test (run before committing)"
+depends = ["lint", "test"]
+
+[tasks.authman]
+description = "Run the authman CLI with the given arguments (e.g. mise run authman status --verify)"
+dir = "{{config_root}}/core"
+run = "cargo run -q --"
+
+[tasks.status]
+description = "authman status"
+dir = "{{config_root}}/core"
+run = "cargo run -q -- status"
+
+[tasks.dry-run]
+description = "authman logout --all --dry-run"
+dir = "{{config_root}}/core"
+run = "cargo run -q -- logout --all --dry-run"

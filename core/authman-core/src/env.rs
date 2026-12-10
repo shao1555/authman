@@ -1,0 +1,102 @@
+//! The environment providers read from. Tests build one around a temporary
+//! home directory so no real account is needed (ADR 0002).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+
+#[derive(Debug, Clone)]
+pub struct Env {
+    home: PathBuf,
+    vars: HashMap<String, String>,
+    path: Vec<PathBuf>,
+    now: DateTime<Utc>,
+}
+
+impl Env {
+    /// The real environment of the current process.
+    pub fn from_system() -> Self {
+        let vars: HashMap<String, String> =
+            std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
+        let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        let path = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+        Self { home, vars, path, now: Utc::now() }
+    }
+
+    /// An isolated environment for tests: no variables, empty `PATH`.
+    pub fn for_home(home: impl Into<PathBuf>) -> Self {
+        Self { home: home.into(), vars: HashMap::new(), path: Vec::new(), now: Utc::now() }
+    }
+
+    pub fn with_var(mut self, key: &str, value: &str) -> Self {
+        self.vars.insert(key.to_string(), value.to_string());
+        self
+    }
+
+    pub fn with_path(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.path = dirs;
+        self
+    }
+
+    pub fn with_now(mut self, now: DateTime<Utc>) -> Self {
+        self.now = now;
+        self
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    pub fn now(&self) -> DateTime<Utc> {
+        self.now
+    }
+
+    /// A non-empty environment variable.
+    pub fn var(&self, key: &str) -> Option<&str> {
+        self.vars.get(key).map(String::as_str).filter(|v| !v.is_empty())
+    }
+
+    pub fn has_var(&self, key: &str) -> bool {
+        self.var(key).is_some()
+    }
+
+    /// A directory from an environment variable, or `default` under home.
+    pub fn dir_from_var(&self, key: &str, default: &str) -> PathBuf {
+        match self.var(key) {
+            Some(v) => self.expand(v),
+            None => self.home.join(default),
+        }
+    }
+
+    /// `$XDG_CONFIG_HOME`, or `~/.config` (also on macOS, as most CLIs do).
+    pub fn config_home(&self) -> PathBuf {
+        self.dir_from_var("XDG_CONFIG_HOME", ".config")
+    }
+
+    fn expand(&self, v: &str) -> PathBuf {
+        match v.strip_prefix("~/") {
+            Some(rest) => self.home.join(rest),
+            None => PathBuf::from(v),
+        }
+    }
+
+    /// Look a binary up on `PATH`.
+    pub fn find_binary(&self, name: &str) -> Option<PathBuf> {
+        let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat", ""] } else { &[""] };
+        self.path
+            .iter()
+            .find_map(|dir| exts.iter().map(|ext| dir.join(format!("{name}{ext}"))).find(|p| is_executable(p)))
+    }
+}
+
+#[cfg(unix)]
+fn is_executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    p.metadata().map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(p: &Path) -> bool {
+    p.is_file()
+}
