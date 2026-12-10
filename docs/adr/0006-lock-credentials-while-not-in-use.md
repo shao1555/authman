@@ -21,6 +21,11 @@ Date: 2026-12-10 / Status: Proposed
   - **Keychain round trip:** a `gh` Keychain item was moved into an encrypted file and restored. The value and ACL came back identical, and no prompt appeared on the way out.
   - **Secure Enclave key in an unsigned binary:** an ad-hoc signed binary can create and use a Secure Enclave key. One Touch ID approval covers several key operations, and the dialog shows a reason the app supplies.
   - **Lid closed:** with the MacBook lid closed and no Touch ID, the login password works instead.
+- **What a same-user attacker can already do** sets the bar. Code running as the user can read, replace or delete the credential files and the Keychain items that trust `security` directly. It can also run the official CLIs. Locking cannot take that away while a provider is unlocked. What locking adds, and what authman must never undo, is:
+  - While locked, nothing usable is left where the CLIs look.
+  - authman never writes outside the places its provider definitions name.
+  - authman never reports a provider as locked while usable credentials remain.
+  - authman never discards a credential through its own failure, a crash, or tampered state it can detect.
 - ADR 0003 rejected an authman vault for v1: it would make authman a high-value secret store. This ADR revisits that, for the reasons above and because of how the vault is keyed (ADR 0008). The encrypted vault is useless without this Mac's Secure Enclave and the user's presence.
 
 ## Decision
@@ -34,7 +39,7 @@ Date: 2026-12-10 / Status: Proposed
   - Menu: each provider has Lock or Unlock. "Lock All" at the top locks every unlocked provider with no prompt.
   - Unlocking several providers in one action asks once.
   - CLI:
-    - `authman lock <provider>…`
+    - `authman lock <provider>…`: the CLI locks only with a recipient it can verify (ADR 0008).
     - `authman lock --all`
     - `authman unlock <provider>… [--for <duration>]`: the Helper App asks for approval. Available once the Helper App and the CLI can check each other's signature (ADR 0008).
 - **Automatic locking**: the Helper App locks every provider:
@@ -43,23 +48,34 @@ Date: 2026-12-10 / Status: Proposed
   - when an unlock's duration (`--for`, or the default from settings) runs out
 
   Without the Helper App, the CLI locks expired unlocks the next time it runs.
-- **A new status, `Locked`**: a provider whose vault exists is reported as `Locked`, with the time it was locked. Detection does not read the vault.
+- **New statuses, `Locked` and `Partly locked`**: a provider is `Locked` only when its vault is committed and detection confirms that none of its credentials remain in place. If a vault exists and credentials remain (a lock interrupted after the vault was written, or items that cannot be moved, see ADR 0007), it is `Partly locked`, and the next lock finishes the job. Detection does not read the vault.
   - The Helper App offers Unlock for it, not "Log in again" (ADR 0005).
   - Forget is refused for a locked provider, as for one still logged in.
 - **No credential is ever lost by locking or unlocking**:
+  - **One operation per provider at a time.** Lock, unlock and discard take an exclusive lock on `vault/<provider>.lock`, whether they run in the CLI or the Helper App. Each step is recorded in a journal, `vault/<provider>.state`, written atomically before the step runs. The steps are `locking`, `vault-committed`, `locked`, `unlocking` and `restored`.
   - **Lock:** in this order:
-    1. Write the vault through a temporary file, with `fsync` and rename, mode `0600` in a `0700` directory.
-    2. Check that it is a complete age file for the expected recipient.
-    3. Only then remove the originals.
-
-    If removing an original fails, the provider is reported as partly locked, and Unlock restores it.
+    1. Check the recipient and its generation against the enrolled key (ADR 0008). On a mismatch, stop and leave everything in place.
+    2. Take a consistent snapshot of every item (ADR 0007). Defer the lock if that is not possible, for example while a CLI is writing its database.
+    3. Write the vault through a temporary file, with `fsync` and rename, mode `0600` in a `0700` directory. Journal: `vault-committed`.
+    4. Remove each original, but only after confirming that it is unchanged since the snapshot. If it changed (a token refresh, a new login), take a new snapshot and repeat, or defer.
+    5. Confirm by detection that nothing usable remains. Journal: `locked`.
+  - **Recovery:** an operation found in an intermediate step (after a crash, or an earlier failure) is finished or reported, never assumed.
+    - `vault-committed` with originals still present is `Partly locked`, and the next lock resumes at step 4.
+    - `unlocking` resumes the restore from the vault, which still exists.
   - **Unlock:** in this order:
-    1. Decrypt in memory.
-    2. Restore every item.
-    3. Delete the vault only after all items are back.
+    1. Decrypt in memory and verify the payload: the destination list's signature, each record's slot, and the account in each record (ADR 0008). New destinations and accounts are shown in the same dialog for approval.
+    2. Restore every approved item to its destination, merging with anything written while locked (next point).
+    3. Journal: `restored`.
+    4. Delete the vault only after all items are back. Records the user did not approve stay in the vault, and the provider is `Partly locked`.
 
     A cancelled or failed authentication changes nothing.
-- **A login made while locked wins**: the user may log in again while a provider is locked. If the original location then holds a live session (ADR 0002 detection), unlocking keeps the new session and discards the vault's copy of that item. If it holds nothing usable, the vault's copy is restored. Example of nothing usable: an empty database that the CLI recreated.
+  - **Acceptance tests:**
+    - Interrupt a lock after the vault rename and after each removal, then run `status` and lock again. Expect `Partly locked`, then `Locked`, with no credential lost.
+    - Interrupt an unlock after each restore. Expect the next unlock to finish it.
+- **Logins made while locked are merged, per account**: the user may log in again while a provider is locked.
+  - Each store has a merge unit, defined in ADR 0007: a file, an account's row, a cache entry, a host, or a Keychain item.
+  - On unlock, a unit that exists in both places keeps the new one; a unit only in the vault is restored. Example: gcloud accounts A and B in the vault, and C logged in while locked, gives A, B and C.
+  - A store with no safe merge (for example a file format authman cannot parse) is a conflict. The vault is kept, nothing in place is overwritten, and the user chooses: keep the new login and discard the vault's copy, or replace it.
 - **Logging out a locked provider unlocks it first**, so that the official logout command can revoke the token on the server. Deleting only the vault is offered separately as "Discard", which says that nothing is revoked.
 - **What locking does not protect** (to be stated in the README):
   - Credentials that were copied before the lock.
@@ -72,7 +88,7 @@ Date: 2026-12-10 / Status: Proposed
 | Target | Access path | Record / output |
 |---|---|---|
 | Credentials being locked or unlocked | Read and written by `authman-core` (files, entries) or through `security` and credential helpers (ADR 0007). Held in memory only for the operation, then zeroed | Values never appear in output, logs or the UI (ADR 0003). The vault holds them only encrypted |
-| Vault files (`vault/<provider>.age`) | Written on lock; decrypted on unlock by the Helper App after user presence (ADR 0008) | Encrypted payload. Outside the encryption: the provider id, the key generation and the lock time only |
+| Vault files (`vault/<provider>.age`) and their journals and signed destination lists | Written on lock; decrypted on unlock by the Helper App after user presence (ADR 0008) | Encrypted payload. Outside the encryption: the provider id, the key generation, the lock time, the journal step, and the signed destination list (ADR 0008), which names paths and Keychain services, not values |
 | Item names inside the vault (paths, Keychain service and account) | Encrypted with the values | Not visible while locked, so no account names are stored in plaintext (ADR 0005) |
 
 ## Alternatives not taken
@@ -100,5 +116,5 @@ Date: 2026-12-10 / Status: Proposed
 ## Open questions
 
 - The default unlock duration: until the screen locks, or a fixed time such as 8 hours.
-- Whether to refuse locking while a CLI has the files open, for example gcloud's SQLite database during a command, or to retry later.
+- How long to keep retrying a deferred lock, and how to tell the user that a provider could not be locked yet.
 - Whether to show a notification when something tries to use a locked provider. authman cannot see this without a virtual file system.
