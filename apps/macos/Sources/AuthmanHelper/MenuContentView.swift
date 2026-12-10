@@ -148,13 +148,21 @@ struct MenuContentView: View {
         Task {
             guard let request = await model.prepare(ids: ids) else { return }
             let plans = request.plans()
-            guard !plans.isEmpty else { return }
-            // e.g. a login only Verify sees, backed by an environment variable.
+            // Bulk planning covers only sessions in local files. Providers shown
+            // in the menu but missing from the plan (e.g. a login only Verify
+            // sees) are planned by id just to get authman-core's reason; that
+            // request is never executed.
+            let planned = Set(plans.map(\.id))
+            let missing = ids.isEmpty ? model.withSessions.map(\.id).filter { !planned.contains($0) } : []
+            let notHandled = missing.isEmpty ? [] : (await model.prepare(ids: missing)?.plans() ?? [])
+
             guard plans.contains(where: \.isActionable) else {
-                Confirm.nothingToDo(plans: plans)
+                if !plans.isEmpty || !notHandled.isEmpty {
+                    Confirm.nothingToDo(plans: plans + notHandled)
+                }
                 return
             }
-            guard Confirm.logout(plans: plans) else { return }
+            guard Confirm.logout(plans: plans, notHandled: notHandled) else { return }
             await model.execute(request, forceLocal: false)
 
             let remaining = model.lastResults.filter { $0.remaining == .active || $0.remaining == .expired }.map(\.id)

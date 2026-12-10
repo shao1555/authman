@@ -197,7 +197,16 @@ fn logout_plan_without_binaries_is_blocked_and_keeps_config() {
     let plans = app(home.path()).plan_logout(&[]).unwrap();
 
     let aws = plans.iter().find(|p| p.id == "aws").unwrap();
-    assert!(aws.blocked.is_some());
+    assert_eq!(aws.blocked.as_deref(), Some("`aws` is not on PATH; only --force-local can clean up"));
+
+    // Review: a session on disk with the CLI missing must say so, not claim
+    // there is no session. npm's .npmrc is configuration, so no files.
+    let npm = plans.iter().find(|p| p.id == "npm").unwrap();
+    assert!(npm.local_files.is_empty());
+    assert_eq!(
+        npm.blocked.as_deref(),
+        Some("`npm` is not on PATH, and authman has no token files it may delete for this provider")
+    );
     assert!(aws.local_files.iter().all(|f| f.to_string_lossy().contains("/cache/")));
 
     // Configuration files are never deletion targets (ADR 0002, section 3).
@@ -228,6 +237,15 @@ fn force_local_deletes_token_files_only() {
     assert!(home.path().join(".aws/config").exists());
     assert!(home.path().join(".aws/credentials").exists());
     assert!(!home.path().join(".config/gcloud/credentials.db").exists());
+}
+
+#[test]
+fn unknown_status_plan_gives_the_detection_error() {
+    let home = tempfile::tempdir().unwrap();
+    write(home.path(), ".docker/config.json", "{ not json");
+    let plans = app(home.path()).plan_logout(&["docker".into()]).unwrap();
+    let blocked = plans[0].blocked.as_deref().unwrap();
+    assert!(blocked.starts_with("status could not be determined: unrecognized format"), "{blocked}");
 }
 
 #[test]

@@ -36,6 +36,8 @@ Each provider returns one of these statuses.
 | `gh` | `gh auth status` | exit code 0 |
 | `npm` | `npm whoami` (default registry only) | exit code 0 and non-empty output |
 
+  Status commands run with a timeout. Their stdout is drained without being kept, and reading stops at most 2 seconds after the command exits, even if a background process it started still holds the pipe. The pipe is closed before the call returns, so nothing (thread or file descriptor) outlives it; this matters for the long-running Helper App.
+
   These have none: `aws` (`aws sts get-caller-identity` only checks the default profile), `gcloud-adc` and `stripe` (their only commands print tokens), `firebase` and `wrangler` (exit 0 even when logged out), `terraform` and `docker` (no status command).
 
 ### 2.1 Credentials passed in environment variables are only shown

@@ -3,9 +3,11 @@
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+#[cfg(not(unix))]
 use std::sync::mpsc;
 use std::time::Duration;
 
+#[cfg(not(unix))]
 use wait_timeout::ChildExt;
 
 use crate::env::Env;
@@ -135,28 +137,25 @@ impl Authman {
             if ids.is_empty() && !report.status.has_session() {
                 continue;
             }
-            let installed = report.installed;
             let commands =
                 if report.status.has_session() { p.logout_commands(&self.env, &report.sessions) } else { Vec::new() };
-            let blocked = if !report.status.has_session() {
-                Some(NO_SESSION.to_string())
-            } else if !installed && !commands.is_empty() {
-                Some(format!("`{}` is not on PATH; only --force-local can clean up", p.binary()))
+            // Files are only ever deleted while a session remains.
+            let local_files = if report.status.has_session() {
+                crate::util::existing(p.local_token_files(&self.env))
             } else {
-                None
+                Vec::new()
             };
-            plans.push(LogoutPlan {
-                id: p.id().into(),
-                name: p.name().into(),
-                commands,
-                // Files are only ever deleted while a session remains.
-                local_files: if report.status.has_session() {
-                    crate::util::existing(p.local_token_files(&self.env))
-                } else {
-                    Vec::new()
-                },
-                blocked,
-            });
+            let blocked = match (report.status, &report.reason) {
+                (Status::Unknown, Some(reason)) => Some(format!("status could not be determined: {reason}")),
+                (s, _) if !s.has_session() => Some(NO_SESSION.to_string()),
+                _ if report.installed || commands.is_empty() => None,
+                _ if local_files.is_empty() => Some(format!(
+                    "`{}` is not on PATH, and authman has no token files it may delete for this provider",
+                    p.binary()
+                )),
+                _ => Some(format!("`{}` is not on PATH; only --force-local can clean up", p.binary())),
+            };
+            plans.push(LogoutPlan { id: p.id().into(), name: p.name().into(), commands, local_files, blocked });
         }
         Ok(plans)
     }
@@ -230,37 +229,129 @@ impl Authman {
             .spawn()
             .map_err(|e| format!("failed to start: {}", e.kind()))?;
 
-        let reader = child.stdout.take().map(|mut out| {
-            let (tx, rx) = mpsc::channel();
-            std::thread::spawn(move || {
-                // Stop at the first non-whitespace byte: that is all we need,
-                // and it avoids holding the output (ADR 0003).
-                let mut byte = [0u8; 1];
-                let mut nonempty = false;
-                while let Ok(1) = out.read(&mut byte) {
-                    if !byte[0].is_ascii_whitespace() {
-                        nonempty = true;
-                        break;
-                    }
-                }
-                let _ = tx.send(nonempty);
-                // Keep draining so the child never blocks on a full pipe.
-                let _ = std::io::copy(&mut out, &mut std::io::sink());
-            });
-            rx
-        });
+        wait_and_peek(&mut child, timeout)
+    }
+}
 
-        let status = match child.wait_timeout(timeout).map_err(|e| e.kind().to_string())? {
-            Some(s) => s,
-            None => {
+/// Wait for the child, draining its stdout (if piped) without keeping it, and
+/// report the exit code and whether stdout had any non-whitespace byte.
+///
+/// Everything happens on the calling thread with non-blocking reads, and the
+/// pipe is closed before returning. A grandchild that inherited stdout can
+/// keep the pipe open indefinitely; we stop reading `STDOUT_GRACE` after the
+/// child exits, so nothing (thread or file descriptor) outlives this call.
+#[cfg(unix)]
+fn wait_and_peek(child: &mut std::process::Child, timeout: Duration) -> Result<(Option<i32>, bool), String> {
+    use std::os::fd::AsRawFd;
+    use std::time::Instant;
+
+    const POLL: Duration = Duration::from_millis(20);
+    let deadline = Instant::now() + timeout;
+    let mut out = child.stdout.take();
+    if let Some(o) = &out {
+        set_nonblocking(o.as_raw_fd()).map_err(|e| e.kind().to_string())?;
+    }
+    let mut nonempty = false;
+    let mut exited: Option<(Option<i32>, Instant)> = None;
+
+    loop {
+        if let Some(o) = out.as_mut() {
+            match drain(o, &mut nonempty) {
+                Drained::Eof => out = None,
+                Drained::WouldBlock => {}
+            }
+        }
+        if exited.is_none()
+            && let Some(status) = child.try_wait().map_err(|e| e.kind().to_string())?
+        {
+            exited = Some((status.code(), Instant::now()));
+        }
+        match exited {
+            // Done once stdout is closed, the answer is known, or the grace ends.
+            Some((code, at)) if out.is_none() || nonempty || at.elapsed() >= STDOUT_GRACE => {
+                return Ok((code, nonempty));
+            }
+            Some(_) => {}
+            None if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!("timed out after {}s", timeout.as_secs()));
             }
-        };
-        let nonempty = reader.map(|rx| rx.recv_timeout(STDOUT_GRACE).unwrap_or(false)).unwrap_or(false);
-        Ok((status.code(), nonempty))
+            None => {}
+        }
+        std::thread::sleep(POLL);
     }
+    // `out` is dropped (closed) on every return path.
+}
+
+#[cfg(unix)]
+enum Drained {
+    Eof,
+    WouldBlock,
+}
+
+/// Read whatever is available, noting non-whitespace. Bytes are inspected in
+/// a stack buffer and zeroed, never kept (ADR 0003).
+#[cfg(unix)]
+fn drain(out: &mut std::process::ChildStdout, nonempty: &mut bool) -> Drained {
+    let mut buf = [0u8; 4096];
+    // At most 1 MiB per call, so a child that writes nonstop cannot keep us
+    // from checking the deadline.
+    for _ in 0..256 {
+        match out.read(&mut buf) {
+            Ok(0) => return Drained::Eof,
+            Ok(n) => {
+                *nonempty |= buf[..n].iter().any(|b| !b.is_ascii_whitespace());
+                buf[..n].fill(0);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Drained::WouldBlock,
+            Err(_) => return Drained::Eof,
+        }
+    }
+    Drained::WouldBlock
+}
+
+#[cfg(unix)]
+fn set_nonblocking(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    // SAFETY: `fd` is a valid, open descriptor owned by the caller's ChildStdout.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Fallback without non-blocking pipes: a reader thread. The caller's wait is
+/// bounded, but the thread can outlive it while a grandchild holds stdout.
+#[cfg(not(unix))]
+fn wait_and_peek(child: &mut std::process::Child, timeout: Duration) -> Result<(Option<i32>, bool), String> {
+    let reader = child.stdout.take().map(|mut out| {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let mut nonempty = false;
+            while let Ok(n) = out.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                nonempty |= buf[..n].iter().any(|b| !b.is_ascii_whitespace());
+                buf[..n].fill(0);
+            }
+            let _ = tx.send(nonempty);
+        });
+        rx
+    });
+    let status = match child.wait_timeout(timeout).map_err(|e| e.kind().to_string())? {
+        Some(s) => s,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("timed out after {}s", timeout.as_secs()));
+        }
+    };
+    let nonempty = reader.map(|rx| rx.recv_timeout(STDOUT_GRACE).unwrap_or(false)).unwrap_or(false);
+    Ok((status.code(), nonempty))
 }
 
 impl Default for Authman {
