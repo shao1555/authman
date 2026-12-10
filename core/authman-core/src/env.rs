@@ -21,7 +21,7 @@ impl Env {
         let vars: HashMap<String, String> =
             std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
         let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
-        let path = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+        let path = absolute_dirs(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
         Self { home, vars, path, now: None }
     }
 
@@ -36,14 +36,14 @@ impl Env {
     }
 
     pub fn with_path(mut self, dirs: Vec<PathBuf>) -> Self {
-        self.path = dirs;
+        self.path = absolute_dirs(dirs);
         self
     }
 
     /// Append directories to `PATH`. GUI apps on macOS start with a minimal
     /// `PATH`, so the Helper App passes the user's login-shell `PATH` here.
     pub fn with_extra_path(mut self, dirs: impl IntoIterator<Item = PathBuf>) -> Self {
-        for d in dirs {
+        for d in absolute_dirs(dirs) {
             if !self.path.contains(&d) {
                 self.path.push(d);
             }
@@ -119,6 +119,15 @@ impl Env {
             .iter()
             .find_map(|dir| exts.iter().map(|ext| dir.join(format!("{name}{ext}"))).find(|p| is_executable(p)))
     }
+}
+
+/// Resolve relative `PATH` entries (including an empty one, meaning the
+/// current directory) against the current directory now. Commands run in a
+/// scratch directory, where a relative entry would point somewhere else, both
+/// for finding the CLI and for the `PATH` it is given.
+fn absolute_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let cwd = std::env::current_dir().ok();
+    dirs.into_iter().filter_map(|d| if d.is_absolute() { Some(d) } else { cwd.as_ref().map(|c| c.join(&d)) }).collect()
 }
 
 #[cfg(unix)]

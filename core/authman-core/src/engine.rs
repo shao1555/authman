@@ -217,22 +217,31 @@ impl Authman {
         KnownLogins::path(&self.env.state_dir())
     }
 
-    /// Remember the providers with sessions in `reports`, and their login
-    /// targets. Only sessions found in local files count, not `--verify`.
-    /// The file is written only when something new was seen.
+    /// Remember the providers with live sessions in `reports`, and their
+    /// login targets. Only sessions found in local files count, not
+    /// `--verify`, and expired ones do not: an expired session is not a new
+    /// login, so a target forgotten while it lingers stays forgotten. The
+    /// file is written only when something new was seen.
     pub fn remember(&self, reports: &[ProviderReport]) -> Result<(), String> {
-        let path = self.known_logins_path();
-        let mut known = KnownLogins::load(&path)?;
-        let mut changed = false;
-        for r in reports.iter().filter(|r| !r.sessions.is_empty()) {
-            if let Some(p) = self.provider(&r.id) {
-                changed |= known.add(p.id(), p.login_targets(&self.env, &r.sessions));
+        let seen: Vec<(&'static str, Vec<String>)> = reports
+            .iter()
+            .filter_map(|r| {
+                let live: Vec<_> = r.sessions.iter().filter(|s| !s.expired).cloned().collect();
+                let p = self.provider(&r.id)?;
+                (!live.is_empty()).then(|| (p.id(), p.login_targets(&self.env, &live)))
+            })
+            .collect();
+        if seen.is_empty() {
+            return Ok(());
+        }
+        KnownLogins::update(&self.known_logins_path(), |known| {
+            let mut changed = false;
+            for (id, targets) in seen {
+                changed |= known.add(id, targets);
             }
-        }
-        if changed {
-            known.save(&path).map_err(|e| format!("cannot write {}: {}", path.display(), e.kind()))?;
-        }
-        Ok(())
+            changed
+        })
+        .map(|_| ())
     }
 
     /// Logins authman has seen, in provider order.
@@ -269,13 +278,7 @@ impl Authman {
 
     /// Forget one remembered target, or the whole provider when `None`.
     pub fn forget(&self, id: &str, target: Option<&str>) -> Result<bool, String> {
-        let path = self.known_logins_path();
-        let mut known = KnownLogins::load(&path)?;
-        let removed = known.remove(id, target);
-        if removed {
-            known.save(&path).map_err(|e| format!("cannot write {}: {}", path.display(), e.kind()))?;
-        }
-        Ok(removed)
+        KnownLogins::update(&self.known_logins_path(), |known| known.remove(id, target))
     }
 
     /// Run an interactive command (a login) attached to this terminal, with

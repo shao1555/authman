@@ -343,3 +343,28 @@ fn commands_run_in_a_private_scratch_directory() {
     assert_ne!(cwd, std::env::current_dir().unwrap().canonicalize().unwrap());
     assert!(!cwd.exists(), "{} was not removed", cwd.display());
 }
+
+/// Review #2-2: a relative `PATH` entry still works after commands moved to
+/// a scratch directory, for the CLI and for what it runs.
+#[cfg(unix)]
+#[test]
+fn relative_path_entries_survive_the_scratch_directory() {
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("relpath-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let (bin, interp) = (base.join("bin"), base.join("interp"));
+    script(&bin, "npm", "#!/usr/bin/env authman-test-interp\n");
+    script(&interp, "authman-test-interp", "#!/bin/sh\necho alice\n");
+
+    let cwd = std::env::current_dir().unwrap();
+    let relative = |p: &Path| {
+        let common = cwd.ancestors().find(|a| p.starts_with(a)).unwrap();
+        let ups = cwd.strip_prefix(common).unwrap().components().count();
+        std::iter::repeat_n(Path::new(".."), ups).collect::<std::path::PathBuf>().join(p.strip_prefix(common).unwrap())
+    };
+    let home = tempfile::tempdir().unwrap();
+    let env = Env::for_home(home.path()).with_path(vec![relative(&bin), relative(&interp)]);
+    let reports = Authman::with(env, providers::builtin()).status(StatusOptions { verify: true });
+    let npm = by_id(&reports, "npm");
+    let _ = fs::remove_dir_all(&base);
+    assert_eq!(npm.verified, Some(true), "{:?}", npm.notes);
+}

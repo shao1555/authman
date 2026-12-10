@@ -14,6 +14,9 @@ final class AppModel {
     private(set) var errorMessage: String?
     /// Providers authman has seen logged in (ADR 0005).
     private(set) var knownLogins: [KnownLogin] = []
+    /// Why that list could not be read or updated. Shown in the menu, so a
+    /// login is never silently left unremembered.
+    private(set) var historyError: String?
     var terminal: TerminalApp = TerminalApp.preferred {
         didSet { TerminalApp.preferred = terminal }
     }
@@ -75,13 +78,11 @@ final class AppModel {
     func refresh(verify: Bool = false) async {
         guard let client else { return }
         if verify { busyMessage = "Verifying with each CLI…" }
-        // `status` also records the logins it sees, so read the list after it.
-        let (reports, known) = await Task.detached {
-            let reports = client.status(verify: verify)
-            return (reports, (try? client.knownLogins()) ?? [])
-        }.value
-        self.reports = reports
-        knownLogins = known
+        // `status` also records the logins it sees and returns the list.
+        let snapshot = await Task.detached { client.status(verify: verify) }.value
+        reports = snapshot.reports
+        knownLogins = snapshot.knownLogins
+        historyError = snapshot.historyError
         lastUpdated = Date()
         if verify { busyMessage = nil }
     }

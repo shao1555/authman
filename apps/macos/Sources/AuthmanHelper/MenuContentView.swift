@@ -70,6 +70,12 @@ struct MenuContentView: View {
 
     @ViewBuilder
     private var loggedOutSection: some View {
+        if let historyError = model.historyError {
+            Label("Logins are not being remembered: \(historyError)", systemImage: "exclamationmark.triangle")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        }
         if !model.loginCandidates.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Log in again").font(.caption.bold()).foregroundStyle(.secondary)

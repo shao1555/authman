@@ -125,3 +125,98 @@ fn nothing_is_written_until_a_login_is_seen() {
     assert!(!app.known_logins_path().exists());
     assert!(app.known_logins().unwrap().is_empty());
 }
+
+/// Review #2-1: the helper and the CLI can update the list at the same time.
+/// Every update is a locked load–modify–save, so none is lost.
+#[test]
+fn concurrent_updates_are_not_lost() {
+    let state = tempfile::tempdir().unwrap();
+    let fixtures: [(&str, &str, &str); 5] = [
+        ("gh", ".config/gh/hosts.yml", "github.com:\n    user: octocat\n"),
+        ("terraform", ".terraform.d/credentials.tfrc.json", r#"{"credentials":{"app.terraform.io":{}}}"#),
+        ("docker", ".docker/config.json", r#"{"auths":{"ghcr.io":{}}}"#),
+        ("npm", ".npmrc", "//registry.npmjs.org/:_authToken=abc\n"),
+        (
+            "firebase",
+            ".config/configstore/firebase-tools.json",
+            r#"{"user":{"email":"a@example.com"},"tokens":{"refresh_token":"x"}}"#,
+        ),
+    ];
+    let homes: Vec<_> = fixtures
+        .iter()
+        .map(|(_, rel, content)| {
+            let home = tempfile::tempdir().unwrap();
+            write(home.path(), rel, content);
+            home
+        })
+        .collect();
+    let state_dir = state.path().to_str().unwrap().to_string();
+    for round in 0..20 {
+        let file = state.path().join("known-logins.json");
+        let _ = fs::remove_file(&file);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(homes.len()));
+        std::thread::scope(|s| {
+            for home in &homes {
+                let (barrier, state_dir) = (barrier.clone(), state_dir.clone());
+                s.spawn(move || {
+                    let env = Env::for_home(home.path()).with_var("AUTHMAN_STATE_DIR", &state_dir);
+                    let app = Authman::with(env, providers::builtin());
+                    let reports = app.status(StatusOptions::default());
+                    barrier.wait();
+                    app.remember(&reports).unwrap();
+                });
+            }
+        });
+        let env = Env::for_home(homes[0].path()).with_var("AUTHMAN_STATE_DIR", &state_dir);
+        let known = Authman::with(env, providers::builtin()).known_logins().unwrap();
+        let ids: Vec<&str> = known.iter().map(|k| k.id.as_str()).collect();
+        for (id, _, _) in &fixtures {
+            assert!(ids.contains(id), "round {round}: {id} lost, have {ids:?}");
+        }
+    }
+}
+
+/// Review #2-4: a file from a newer authman is never overwritten.
+#[test]
+fn newer_format_is_left_untouched() {
+    let home = tempfile::tempdir().unwrap();
+    populate(home.path());
+    let app = app(home.path());
+    let path = app.known_logins_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let newer = r#"{"version":2,"providers":{"az":{"targets":[],"extra":true}}}"#;
+    fs::write(&path, newer).unwrap();
+
+    let err = app.remember(&app.status(StatusOptions::default())).unwrap_err();
+    assert!(err.contains("newer"), "{err}");
+    assert!(app.forget("az", None).is_err());
+    assert!(app.known_logins().is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), newer);
+}
+
+/// Review #2-3: Forget on an expired session sticks. Only live sessions are
+/// remembered, so the expired one is not added back on the next refresh;
+/// a new login is.
+#[test]
+fn forget_on_an_expired_session_sticks() {
+    let home = tempfile::tempdir().unwrap();
+    write(home.path(), ".aws/config", "[profile dev]\nsso_start_url = https://corp.awsapps.com/start\n");
+    let token = |expires: &str| {
+        format!(r#"{{"startUrl":"https://corp.awsapps.com/start","accessToken":"x","expiresAt":"{expires}"}}"#)
+    };
+    write(home.path(), ".aws/sso/cache/a.json", &token("2030-01-01T00:00:00Z"));
+    let app = app(home.path());
+    seen(&app);
+
+    write(home.path(), ".aws/sso/cache/a.json", &token("2020-01-01T00:00:00Z"));
+    seen(&app);
+    assert_eq!(app.known_logins().unwrap()[0].targets, ["dev"], "kept after expiry");
+
+    app.forget("aws", None).unwrap();
+    seen(&app);
+    assert!(app.known_logins().unwrap().is_empty(), "expired session added back");
+
+    write(home.path(), ".aws/sso/cache/a.json", &token("2030-01-01T00:00:00Z"));
+    seen(&app);
+    assert_eq!(app.known_logins().unwrap()[0].targets, ["dev"], "a new login is remembered");
+}

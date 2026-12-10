@@ -108,6 +108,15 @@ impl From<core::KnownLogin> for KnownLogin {
     }
 }
 
+/// Result of `AuthmanClient::status`.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct StatusSnapshot {
+    pub reports: Vec<ProviderReport>,
+    pub known_logins: Vec<KnownLogin>,
+    /// Why the list of seen logins could not be read or updated, if so.
+    pub history_error: Option<String>,
+}
+
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum AuthmanError {
     #[error("{message}")]
@@ -197,13 +206,30 @@ impl AuthmanClient {
         Arc::new(Self { inner: Authman::with(env, core::providers::builtin()) })
     }
 
-    /// Status of every provider. Providers with sessions in local files are
-    /// also remembered for `known_logins` (ADR 0005); failing to write that
-    /// list does not fail the status.
-    pub fn status(&self, verify: bool) -> Vec<ProviderReport> {
+    /// Status of every provider, and the logins authman has seen. Live
+    /// sessions found in local files are remembered first (ADR 0005). A
+    /// failure to read or update that list does not hide the status; it is
+    /// returned in `history_error` for the app to show.
+    pub fn status(&self, verify: bool) -> StatusSnapshot {
         let reports = self.inner.status(StatusOptions { verify });
-        let _ = self.inner.remember(&reports);
-        reports.into_iter().map(Into::into).collect()
+        let mut errors: Vec<String> = Vec::new();
+        if let Err(e) = self.inner.remember(&reports) {
+            errors.push(e);
+        }
+        let known_logins = match self.inner.known_logins() {
+            Ok(k) => k.into_iter().map(Into::into).collect(),
+            Err(e) => {
+                if !errors.contains(&e) {
+                    errors.push(e);
+                }
+                Vec::new()
+            }
+        };
+        StatusSnapshot {
+            reports: reports.into_iter().map(Into::into).collect(),
+            known_logins,
+            history_error: (!errors.is_empty()).then(|| errors.join("; ")),
+        }
     }
 
     /// Providers authman has seen logged in, with their remembered targets.

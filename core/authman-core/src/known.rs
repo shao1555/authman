@@ -39,8 +39,9 @@ impl KnownLogins {
         state_dir.join(FILE_NAME)
     }
 
-    /// Load the list. A missing file is empty. Unknown versions and invalid
-    /// targets are dropped rather than trusted.
+    /// Load the list. A missing file is empty. Invalid targets are dropped
+    /// rather than trusted. A file in another format version is an error, so
+    /// an older authman never overwrites what a newer one wrote.
     pub fn load(path: &Path) -> Result<Self, String> {
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
@@ -50,7 +51,12 @@ impl KnownLogins {
         let mut known: Self =
             serde_json::from_str(&text).map_err(|_| format!("unrecognized format: {}", path.display()))?;
         if known.version != VERSION {
-            return Ok(Self::default());
+            let which = if known.version > VERSION { "a newer" } else { "an unsupported" };
+            return Err(format!(
+                "{} is in {which} format (version {}); authman leaves it unchanged",
+                path.display(),
+                known.version
+            ));
         }
         for e in known.providers.values_mut() {
             e.targets.retain(|t| valid_target(t));
@@ -58,19 +64,45 @@ impl KnownLogins {
         Ok(known)
     }
 
-    /// Write atomically, readable by the owner only.
-    pub fn save(&mut self, path: &Path) -> std::io::Result<()> {
-        self.version = VERSION;
+    /// Load, change and save the list as one step, holding an exclusive lock
+    /// on a separate lock file, so the Helper App and the CLI never lose each
+    /// other's updates. `change` returns whether it changed anything; the file
+    /// is written only then. Returns that value.
+    pub fn update(path: &Path, change: impl FnOnce(&mut Self) -> bool) -> Result<bool, String> {
+        let io_err = |what: &str, p: &Path, e: std::io::Error| format!("cannot {what} {}: {}", p.display(), e.kind());
         let dir = path.parent().unwrap_or(Path::new("."));
-        create_private_dir(dir)?;
-        let tmp = path.with_extension("json.tmp");
-        {
-            let mut f = open_private(&tmp)?;
+        create_private_dir(dir).map_err(|e| io_err("create", dir, e))?;
+        let lock_path = path.with_extension("lock");
+        let lock = open_private(&lock_path, false).map_err(|e| io_err("open", &lock_path, e))?;
+        lock.lock().map_err(|e| io_err("lock", &lock_path, e))?;
+
+        let mut known = Self::load(path)?;
+        let changed = change(&mut known);
+        if changed {
+            known.save(path).map_err(|e| io_err("write", path, e))?;
+        }
+        Ok(changed)
+        // `lock` is released when it is dropped here.
+    }
+
+    /// Write atomically through a temporary file of our own, readable by the
+    /// owner only. Call through `update`, which holds the lock.
+    fn save(&mut self, path: &Path) -> std::io::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        self.version = VERSION;
+        let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let written = (|| {
+            let mut f = open_private(&tmp, true)?;
             f.write_all(serde_json::to_string_pretty(self).expect("serializable").as_bytes())?;
             f.write_all(b"\n")?;
             f.sync_all()?;
+            std::fs::rename(&tmp, path)
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
-        std::fs::rename(&tmp, path)
+        written
     }
 
     pub fn get(&self, id: &str) -> Option<&Entry> {
@@ -107,14 +139,14 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
+fn open_private(path: &Path, truncate: bool) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)
+    std::fs::OpenOptions::new().write(true).create(true).truncate(truncate).mode(0o600).open(path)
 }
 
 #[cfg(not(unix))]
-fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(path)
+fn open_private(path: &Path, truncate: bool) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().write(true).create(true).truncate(truncate).open(path)
 }
 
 #[cfg(test)]

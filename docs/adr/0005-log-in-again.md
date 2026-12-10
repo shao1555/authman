@@ -11,9 +11,12 @@ Date: 2026-12-10 / Status: Accepted
 
 ## Decision
 
-- **authman remembers which logins it has seen**: whenever `status` finds a session in local files, `authman-core` records the provider id and its login targets in `known-logins.json`. Only passive detection counts; a login seen only by `--verify` (ADR 0002, 2.1) is not recorded, because authman cannot log in to an externally managed credential either.
+- **authman remembers which logins it has seen**: whenever `status` finds a live (not expired) session in local files, `authman-core` records the provider id and its login targets in `known-logins.json`. Only passive detection counts; a login seen only by `--verify` (ADR 0002, 2.1) is not recorded, because authman cannot log in to an externally managed credential either. Expired sessions are not recorded: they are not a new login, and an expired token can linger in a cache, so a target forgotten while it lingers would otherwise come back on the next refresh.
   - The CLI records on `authman status`; the Helper App records on every refresh.
-  - The file is written only when something new is seen, atomically, with mode `0600` in a `0700` directory.
+  - The file is written only when something new is seen, atomically (through a temporary file of the writer's own), with mode `0600` in a `0700` directory.
+  - Every change (remember, forget) is one load–modify–save under an exclusive lock on `known-logins.lock`, so the Helper App and the CLI running at the same time never lose each other's updates. Reads take no lock; the rename makes each write atomic.
+  - The file has a format version. A file in another version is an error, never replaced: an older authman running next to a newer one must not erase its history.
+  - Failing to read or update the file never hides the status. The CLI prints a warning; the Helper App shows the error in the menu, so the user knows their logins are not being remembered before logging out.
   - Location: `$AUTHMAN_STATE_DIR`, or `~/Library/Application Support/authman` on macOS, or `$XDG_STATE_HOME/authman` (`~/.local/state/authman`) elsewhere.
 - **Login targets, never account names**: a target is what the official login command takes to choose where to log in. Account names (e-mail addresses, user names) are not stored, and neither are start URLs or tokens.
 
