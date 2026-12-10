@@ -18,6 +18,9 @@ wait-timeout.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 serde_json.workspace = true

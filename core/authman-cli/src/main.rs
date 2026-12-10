@@ -24,6 +24,9 @@ enum Cmd {
     /// Log in again with the official command, in this terminal. Without
     /// arguments, list the logins authman has seen.
     Login(LoginArgs),
+    /// Find credentials other programs can read without asking you. Without
+    /// options, run every audit available. Values are never read.
+    Audit(AuditArgs),
     /// List the supported providers.
     Providers {
         #[arg(long)]
@@ -67,6 +70,22 @@ struct LogoutArgs {
 }
 
 #[derive(Args)]
+struct AuditArgs {
+    /// Keychain items any process can read without a prompt (macOS).
+    #[arg(long)]
+    keychain: bool,
+    /// Credential files any process can read (not implemented yet).
+    #[arg(long)]
+    file: bool,
+    /// Credentials in environment variables and configuration (not implemented yet).
+    #[arg(long)]
+    env: bool,
+    /// Print JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
 struct LoginArgs {
     /// Provider id (see `authman login` for the ones authman has seen).
     provider: Option<String>,
@@ -90,6 +109,7 @@ fn main() -> ExitCode {
         Cmd::Status(a) => status(&app, &a),
         Cmd::Logout(a) => logout(&app, &a),
         Cmd::Login(a) => login(&app, &a),
+        Cmd::Audit(a) => audit(&a),
         Cmd::Providers { json } => providers(&app, json),
     }
 }
@@ -224,6 +244,34 @@ fn login(app: &Authman, a: &LoginArgs) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn audit(a: &AuditArgs) -> ExitCode {
+    let planned: Vec<&str> =
+        [(a.file, "--file"), (a.env, "--env")].into_iter().filter_map(|(on, flag)| on.then_some(flag)).collect();
+    if !planned.is_empty() {
+        eprintln!("error: `authman audit {}` is not implemented yet", planned.join(" "));
+        return ExitCode::from(2);
+    }
+    // No option: every audit that is implemented.
+    let keychain = a.keychain || !(a.file || a.env);
+    let mut report = serde_json::Map::new();
+    if keychain {
+        match authman_core::keychain::audit() {
+            Ok(k) if a.json => {
+                report.insert("keychain".into(), serde_json::to_value(&k).expect("serializable"));
+            }
+            Ok(k) => print!("{}", table::keychain(&k)),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    if a.json {
+        print_json(&report);
+    }
+    ExitCode::SUCCESS
 }
 
 fn providers(app: &Authman, json: bool) -> ExitCode {
