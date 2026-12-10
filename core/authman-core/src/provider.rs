@@ -68,4 +68,20 @@ pub trait Provider: Send + Sync {
     fn local_token_files(&self, _env: &Env) -> Vec<PathBuf> {
         Vec::new()
     }
+
+    /// What a login target is called in menus: "Profile", "Host", "Registry".
+    fn login_target_kind(&self) -> &'static str {
+        "Target"
+    }
+
+    /// Login targets to remember for the sessions found (ADR 0005), such as
+    /// AWS profiles or gh hosts. Never account names. Empty means the
+    /// provider has a single login with no target.
+    fn login_targets(&self, _env: &Env, _sessions: &[Session]) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The official interactive login command, for `target` or for the CLI's
+    /// default when `None`. Run in a terminal: it prompts or opens a browser.
+    fn login_command(&self, target: Option<&str>) -> CommandSpec;
 }

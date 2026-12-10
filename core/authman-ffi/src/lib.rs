@@ -92,6 +92,44 @@ pub struct LogoutResult {
     pub success: bool,
 }
 
+/// A provider authman has seen logged in (ADR 0005). No account names.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct KnownLogin {
+    pub id: String,
+    pub name: String,
+    pub target_kind: String,
+    /// Empty: log in with the CLI's default.
+    pub targets: Vec<String>,
+    /// Still logged in according to the local files: Forget the whole
+    /// provider is refused until it is logged out. Null: the files could not
+    /// be read, so it is unknown and every Forget is refused.
+    pub signed_in: Option<bool>,
+    /// Targets still logged in; Forget is refused for them.
+    pub signed_in_targets: Vec<String>,
+}
+
+impl From<core::KnownLogin> for KnownLogin {
+    fn from(k: core::KnownLogin) -> Self {
+        Self {
+            id: k.id,
+            name: k.name,
+            target_kind: k.target_kind,
+            targets: k.targets,
+            signed_in: k.signed_in,
+            signed_in_targets: k.signed_in_targets,
+        }
+    }
+}
+
+/// Result of `AuthmanClient::status`.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct StatusSnapshot {
+    pub reports: Vec<ProviderReport>,
+    pub known_logins: Vec<KnownLogin>,
+    /// Why the list of seen logins could not be read or updated, if so.
+    pub history_error: Option<String>,
+}
+
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum AuthmanError {
     #[error("{message}")]
@@ -181,8 +219,53 @@ impl AuthmanClient {
         Arc::new(Self { inner: Authman::with(env, core::providers::builtin()) })
     }
 
-    pub fn status(&self, verify: bool) -> Vec<ProviderReport> {
-        self.inner.status(StatusOptions { verify }).into_iter().map(Into::into).collect()
+    /// Status of every provider, and the logins authman has seen. Live
+    /// sessions found in local files are remembered first (ADR 0005). A
+    /// failure to read or update that list does not hide the status; it is
+    /// returned in `history_error` for the app to show.
+    pub fn status(&self, verify: bool) -> StatusSnapshot {
+        let reports = self.inner.status(StatusOptions { verify });
+        let mut errors: Vec<String> = Vec::new();
+        if let Err(e) = self.inner.remember(&reports) {
+            errors.push(e);
+        }
+        let known_logins = match self.inner.known_logins() {
+            Ok(k) => k.into_iter().map(Into::into).collect(),
+            Err(e) => {
+                if !errors.contains(&e) {
+                    errors.push(e);
+                }
+                Vec::new()
+            }
+        };
+        StatusSnapshot {
+            reports: reports.into_iter().map(Into::into).collect(),
+            known_logins,
+            history_error: (!errors.is_empty()).then(|| errors.join("; ")),
+        }
+    }
+
+    /// Providers authman has seen logged in, with their remembered targets.
+    pub fn known_logins(&self) -> Result<Vec<KnownLogin>, AuthmanError> {
+        let known = self.inner.known_logins().map_err(|message| AuthmanError::InvalidArgument { message })?;
+        Ok(known.into_iter().map(Into::into).collect())
+    }
+
+    /// The shell-quoted official login command for a remembered provider and
+    /// target, to run in the user's terminal. Unremembered targets are refused.
+    pub fn login_command(&self, id: String, target: Option<String>) -> Result<String, AuthmanError> {
+        self.inner
+            .login_command(&id, target.as_deref())
+            .map(|c| c.to_string())
+            .map_err(|message| AuthmanError::InvalidArgument { message })
+    }
+
+    /// Forget a remembered target, or the whole provider when `target` is null.
+    pub fn forget_login(&self, id: String, target: Option<String>) -> Result<(), AuthmanError> {
+        self.inner
+            .forget(&id, target.as_deref())
+            .map(|_| ())
+            .map_err(|message| AuthmanError::InvalidArgument { message })
     }
 
     /// Plan a logout for the given ids (every provider with a session when

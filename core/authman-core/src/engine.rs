@@ -1,7 +1,7 @@
 //! Runs detection, `--verify` and logout across providers.
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 #[cfg(not(unix))]
 use std::sync::mpsc;
@@ -11,8 +11,9 @@ use std::time::Duration;
 use wait_timeout::ChildExt;
 
 use crate::env::Env;
-use crate::model::{CommandSpec, LogoutPlan, LogoutResult, ProviderReport, Status, StepResult};
-use crate::provider::{Provider, VerifyCheck};
+use crate::known::{KnownLogins, valid_target};
+use crate::model::{CommandSpec, KnownLogin, LogoutPlan, LogoutResult, ProviderReport, Session, Status, StepResult};
+use crate::provider::{DetectError, Provider, VerifyCheck};
 use crate::providers;
 
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -211,6 +212,128 @@ impl Authman {
             .collect()
     }
 
+    /// The file listing logins authman has seen (ADR 0005).
+    pub fn known_logins_path(&self) -> PathBuf {
+        KnownLogins::path(&self.env.state_dir())
+    }
+
+    /// The login targets of the live sessions in `sessions`, or `None` when
+    /// none is live. Only sessions found in local files count, not
+    /// `--verify`, and expired ones do not: an expired session is not a new
+    /// login.
+    fn live_targets(&self, p: &dyn Provider, sessions: &[Session]) -> Option<Vec<String>> {
+        let live: Vec<_> = sessions.iter().filter(|s| !s.expired).cloned().collect();
+        (!live.is_empty()).then(|| p.login_targets(&self.env, &live))
+    }
+
+    /// Remember the providers with live sessions in `reports`, and their
+    /// login targets (see `live_targets`). The file is written only when
+    /// something new was seen.
+    pub fn remember(&self, reports: &[ProviderReport]) -> Result<(), String> {
+        let seen: Vec<(&'static str, Vec<String>)> = reports
+            .iter()
+            .filter_map(|r| {
+                let p = self.provider(&r.id)?;
+                Some((p.id(), self.live_targets(p, &r.sessions)?))
+            })
+            .collect();
+        if seen.is_empty() {
+            return Ok(());
+        }
+        KnownLogins::update(&self.known_logins_path(), |known| {
+            let mut changed = false;
+            for (id, targets) in seen {
+                changed |= known.add(id, targets);
+            }
+            changed
+        })
+        .map(|_| ())
+    }
+
+    /// Logins authman has seen, in provider order. Each is checked against
+    /// the local files: while a live session is there, the next status scan
+    /// would remember it again, so it cannot be forgotten (`signed_in`).
+    /// When the files cannot be read, `signed_in` is `None`: unknown, not
+    /// logged out.
+    pub fn known_logins(&self) -> Result<Vec<KnownLogin>, String> {
+        let known = KnownLogins::load(&self.known_logins_path())?;
+        Ok(self
+            .providers()
+            .filter_map(|p| {
+                let entry = known.get(p.id())?;
+                let live = self.local_live_targets(p).ok();
+                Some(KnownLogin {
+                    id: p.id().into(),
+                    name: p.name().into(),
+                    target_kind: p.login_target_kind().into(),
+                    targets: entry.targets.iter().cloned().collect(),
+                    signed_in: live.as_ref().map(Option::is_some),
+                    signed_in_targets: live.flatten().unwrap_or_default(),
+                })
+            })
+            .collect())
+    }
+
+    /// `live_targets` for the sessions in the provider's local files now.
+    /// A failed scan is an error, never "no live session".
+    fn local_live_targets(&self, p: &dyn Provider) -> Result<Option<Vec<String>>, DetectError> {
+        Ok(self.live_targets(p, &p.detect(&self.env)?.sessions))
+    }
+
+    /// The official login command for a remembered provider and target. Only
+    /// remembered targets are accepted, so callers cannot pass arbitrary
+    /// arguments to the CLI.
+    pub fn login_command(&self, id: &str, target: Option<&str>) -> Result<CommandSpec, String> {
+        let p = self.provider(id).ok_or_else(|| format!("unknown provider: {id}"))?;
+        let known = KnownLogins::load(&self.known_logins_path())?;
+        let entry = known.get(id).ok_or_else(|| format!("authman has not seen a login for {id}"))?;
+        if let Some(t) = target
+            && !(valid_target(t) && entry.targets.contains(t))
+        {
+            return Err(format!("authman has not seen {} `{t}` for {id}", p.login_target_kind().to_lowercase()));
+        }
+        Ok(p.login_command(target))
+    }
+
+    /// Forget one remembered target, or the whole provider when `None`.
+    /// Refused while a live session for it is in the local files, because
+    /// the next status scan would remember it again: log out first. Also
+    /// refused when the local files cannot be read, since authman cannot tell
+    /// whether it is still logged in; the entry is left as it is.
+    pub fn forget(&self, id: &str, target: Option<&str>) -> Result<bool, String> {
+        if let Some(p) = self.provider(id)
+            && let Some(live) = self.local_live_targets(p).map_err(|e| {
+                format!("cannot tell whether {} is still logged in ({e}); nothing was forgotten", p.name())
+            })?
+        {
+            match target {
+                None => return Err(format!("{} is still logged in on this computer; log out first", p.name())),
+                Some(t) if live.iter().any(|l| l == t) => {
+                    return Err(format!(
+                        "{} {} `{t}` is still logged in on this computer; log out first",
+                        p.name(),
+                        p.login_target_kind().to_lowercase()
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        KnownLogins::update(&self.known_logins_path(), |known| known.remove(id, target))
+    }
+
+    /// Run an interactive command (a login) attached to this terminal, with
+    /// the same search path as other commands. No timeout: the user is
+    /// answering prompts or approving in a browser.
+    pub fn run_interactive(&self, cmd: &CommandSpec) -> Result<Option<i32>, String> {
+        let bin = self.env.find_binary(&cmd.program).ok_or_else(|| format!("`{}` not found on PATH", cmd.program))?;
+        let mut command = Command::new(bin);
+        if let Ok(path) = std::env::join_paths(self.env.search_path()) {
+            command.env("PATH", path);
+        }
+        let status = command.args(&cmd.args).status().map_err(|e| format!("failed to start: {}", e.kind()))?;
+        Ok(status.code())
+    }
+
     /// Run a command with stdin closed. Its stderr is discarded and stdout is
     /// only checked for being non-empty (ADR 0003: may contain tokens).
     fn run(&self, cmd: &CommandSpec, timeout: Duration, want_stdout: bool) -> Result<(Option<i32>, bool), String> {
@@ -221,6 +344,12 @@ impl Authman {
         if let Ok(path) = std::env::join_paths(self.env.search_path()) {
             command.env("PATH", path);
         }
+        // A fresh working directory, removed when `scratch` drops: GUI apps run
+        // in `/`, where CLIs that write a log to their working directory fail
+        // (firebase-tools), and a project directory could change what a CLI
+        // does (`.npmrc`, `.firebaserc`).
+        let scratch = ScratchDir::new();
+        command.current_dir(scratch.as_ref().map_or(self.env.home(), |d| d.path()));
         let mut child = command
             .args(&cmd.args)
             .stdin(Stdio::null())
@@ -229,7 +358,35 @@ impl Authman {
             .spawn()
             .map_err(|e| format!("failed to start: {}", e.kind()))?;
 
-        wait_and_peek(&mut child, timeout)
+        let result = wait_and_peek(&mut child, timeout);
+        drop(scratch);
+        result
+    }
+}
+
+/// An empty directory only the user can access, deleted on drop.
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new() -> Option<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = format!("authman-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let path = std::env::temp_dir().join(name);
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&path).ok().map(|_| Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

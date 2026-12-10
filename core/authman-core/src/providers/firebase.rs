@@ -71,6 +71,10 @@ impl Provider for Firebase {
         Ok(d)
     }
 
+    fn login_command(&self, _target: Option<&str>) -> CommandSpec {
+        CommandSpec::new("firebase", ["login"])
+    }
+
     fn logout_commands(&self, _env: &Env, _sessions: &[Session]) -> Vec<CommandSpec> {
         vec![CommandSpec::new("firebase", ["logout"])]
     }

@@ -30,6 +30,7 @@ targets:
         CFBundleName: authman
         LSUIElement: true
         LSApplicationCategoryType: public.app-category.developer-tools
+        NSAppleEventsUsageDescription: "authman opens a new iTerm2 or Terminal window to run a CLI's login command."
         NSHumanReadableCopyright: "Copyright (c) 2026 Sho Sawada. MIT License."
     settings:
       base:
@@ -38,6 +39,7 @@ targets:
         # Needs to run other CLIs and read ~/.aws, ~/.azure, ... (ADR 0001).
         ENABLE_APP_SANDBOX: NO
         ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_ENTITLEMENTS: AuthmanHelper.entitlements
         CODE_SIGN_STYLE: Manual
         CODE_SIGN_IDENTITY: "-"
         ENABLE_USER_SCRIPT_SANDBOXING: YES

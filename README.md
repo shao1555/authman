@@ -7,6 +7,7 @@ authman works across all of them: it **shows where you are still logged in, and 
 - Logout runs each CLI's **official logout command**, then checks that nothing is left behind.
 - Token and key values never appear anywhere: not in the table, the JSON, or logs ([ADR 0003](docs/adr/0003-security-and-credential-handling.md)).
 - Configuration files such as `~/.aws/config` are never deleted.
+- authman remembers which logins it has seen (provider, profile / host / registry; no account names) so you can log in again later ([ADR 0005](docs/adr/0005-log-in-again.md)).
 
 ## Usage
 
@@ -20,6 +21,8 @@ authman logout --all --dry-run    # only show what would run
 authman logout gh gcloud          # log out of the given providers, after confirmation
 authman logout --all --yes        # no confirmation
 authman logout aws --force-local  # if a session remains after the official command, delete its token cache files
+authman login                     # list the logins authman has seen (profiles, hosts, registries)
+authman login aws dev             # log in again: runs `aws sso login --profile dev` here
 
 authman providers                 # supported providers
 ```
@@ -29,6 +32,8 @@ authman providers                 # supported providers
 `apps/macos` is a menu bar app built on the same core ([ADR 0004](docs/adr/0004-macos-helper-app.md)).
 It shows a key icon with the number of active sessions, lists each provider's sessions and expiry,
 and logs out of one provider or all of them, showing the official commands before anything runs.
+Providers it has seen logged in stay in the menu after logout, with their AWS profiles, hosts or registries;
+"Log In" opens the official login command in iTerm2 or Terminal ([ADR 0005](docs/adr/0005-log-in-again.md)).
 
 ```sh
 mise run macos:run   # build the Rust core, generate the Xcode project, build, and launch

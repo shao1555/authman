@@ -3,6 +3,7 @@
 
 pub mod engine;
 pub mod env;
+mod known;
 pub mod model;
 pub mod provider;
 pub mod providers;
@@ -10,5 +11,5 @@ mod util;
 
 pub use engine::{Authman, LogoutOptions, StatusOptions};
 pub use env::Env;
-pub use model::{CommandSpec, LogoutPlan, LogoutResult, ProviderReport, Session, Status, StepResult};
+pub use model::{CommandSpec, KnownLogin, LogoutPlan, LogoutResult, ProviderReport, Session, Status, StepResult};
 pub use provider::{DetectError, Detection, Provider, VerifyCheck, VerifySpec};

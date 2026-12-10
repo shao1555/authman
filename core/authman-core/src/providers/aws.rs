@@ -16,6 +16,8 @@ use crate::util::{ini_entries, json_files, parse_time, read_json, read_text};
 
 pub struct Aws;
 
+const ROLE_CACHE_SCOPE: &str = "cached role credentials";
+
 /// `~/.aws/sso/cache/*.json`. Client registration files have no `startUrl`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,6 +68,39 @@ impl Aws {
         }
         Ok(map)
     }
+
+    /// Start URL -> profiles that log in through it, either with their own
+    /// `sso_start_url` or through an `sso_session`.
+    fn sso_profiles(env: &Env) -> BTreeMap<String, Vec<String>> {
+        let Ok(Some(text)) = read_text(&Self::config_file(env)) else { return BTreeMap::new() };
+        let entries = ini_entries(&text, |k| k == "sso_start_url" || k == "sso_session", true);
+        let session_url = |name: &str| {
+            entries.iter().find_map(|(sec, k, v)| {
+                (k == "sso_start_url" && sec.strip_prefix("sso-session ").map(str::trim) == Some(name))
+                    .then(|| v.clone())
+                    .flatten()
+            })
+        };
+        let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (section, key, value) in &entries {
+            let profile = match section.strip_prefix("profile ") {
+                Some(p) => p.trim(),
+                None if section == "default" => "default",
+                None => continue,
+            };
+            let url = match key.as_str() {
+                "sso_start_url" => value.clone(),
+                _ => value.as_deref().and_then(session_url),
+            };
+            if let Some(url) = url {
+                let names = map.entry(url).or_default();
+                if !names.iter().any(|n| n == profile) {
+                    names.push(profile.to_string());
+                }
+            }
+        }
+        map
+    }
 }
 
 impl Provider for Aws {
@@ -102,7 +137,7 @@ impl Provider for Aws {
             let expires_at = c.expiration.as_deref().and_then(parse_time);
             d.sessions.push(Session {
                 account: c.account_id,
-                scope: Some("cached role credentials".into()),
+                scope: Some(ROLE_CACHE_SCOPE.into()),
                 expired: expires_at.is_none_or(|e| e <= now),
                 expires_at,
                 source: Some(path),
@@ -121,6 +156,30 @@ impl Provider for Aws {
         }
         d.notes.extend(super::env_var_notes(env, &["AWS_ACCESS_KEY_ID", "AWS_SESSION_TOKEN"]));
         Ok(d)
+    }
+
+    fn login_target_kind(&self) -> &'static str {
+        "Profile"
+    }
+
+    /// Profiles of the SSO sessions found. Role credentials have no login.
+    fn login_targets(&self, env: &Env, sessions: &[Session]) -> Vec<String> {
+        let profiles = Self::sso_profiles(env);
+        sessions
+            .iter()
+            .filter(|s| s.scope.as_deref() != Some(ROLE_CACHE_SCOPE))
+            .filter_map(|s| profiles.get(s.account.as_deref()?))
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    fn login_command(&self, target: Option<&str>) -> CommandSpec {
+        let mut args = vec!["sso", "login"];
+        if let Some(t) = target {
+            args.extend(["--profile", t]);
+        }
+        CommandSpec::new("aws", args)
     }
 
     fn logout_commands(&self, _env: &Env, _sessions: &[Session]) -> Vec<CommandSpec> {

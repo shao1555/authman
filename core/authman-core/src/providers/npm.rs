@@ -73,6 +73,22 @@ impl Provider for Npm {
         Some(VerifySpec { command: CommandSpec::new("npm", ["whoami"]), check: VerifyCheck::NonEmptyStdout })
     }
 
+    fn login_target_kind(&self) -> &'static str {
+        "Registry"
+    }
+
+    fn login_targets(&self, _env: &Env, sessions: &[Session]) -> Vec<String> {
+        sessions.iter().filter_map(|s| s.scope.clone()).collect()
+    }
+
+    fn login_command(&self, target: Option<&str>) -> CommandSpec {
+        let mut args: Vec<&str> = vec!["login"];
+        if let Some(t) = target {
+            args.extend(["--registry", t]);
+        }
+        CommandSpec::new("npm", args)
+    }
+
     fn logout_commands(&self, _env: &Env, sessions: &[Session]) -> Vec<CommandSpec> {
         sessions
             .iter()
