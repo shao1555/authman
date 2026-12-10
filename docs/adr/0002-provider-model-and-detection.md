@@ -55,6 +55,7 @@ Each provider returns one of these statuses.
 - **For `az`, also run `az account clear` after `az logout`**: after running `az logout --username <user>` for each account, `az account clear` also removes the subscription list in `azureProfile.json`. With `az logout` alone, subscriptions of accounts whose tokens are gone remain, and the user still looks logged in to `az account list` and other tools. `az account clear` removes only the subscription cache and tokens; settings such as `~/.azure/config` are kept.
 - **Configuration files are never deleted**: configuration and profile settings such as `~/.aws/config` and `~/.gitconfig` are out of scope; only **login sessions, tokens and caches** are handled.
 - **Dry run**: `authman logout --all --dry-run` shows in advance what would be run and deleted.
+- **A logout that did nothing is not a success**: when a provider has no session in its local files, its plan has no commands and no files and says why. The result is reported as skipped, with the reason, never as a successful logout.
 - **Offline / fallback**: if an official command fails (network error, etc.), files are not deleted automatically; the failure is reported as an error, and local caches are deleted only with an explicit option (e.g. `--force-local`).
 
 ### 4. Hybrid of built-in and custom definitions

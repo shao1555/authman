@@ -99,7 +99,9 @@ struct MenuContentView: View {
                         Image(systemName: r.success ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
                             .foregroundStyle(r.success ? .green : .orange)
                         Text("\(r.id) → \(r.remaining.label)")
-                        if let failed = r.steps.first(where: { !$0.success }) {
+                        if let skipped = r.skipped {
+                            Text("nothing done").foregroundStyle(.secondary).help(skipped)
+                        } else if let failed = r.steps.first(where: { !$0.success }) {
                             Text(failed.error ?? failed.exitCode.map { "exit \($0)" } ?? "failed")
                                 .foregroundStyle(.secondary)
                         }
@@ -140,17 +142,25 @@ struct MenuContentView: View {
 
     /// Confirm with the planned commands, log out, and offer `--force-local`
     /// if a session remains. `ids` empty means every provider with a session.
+    /// Each confirmation shows a plan held in a `LogoutRequest`, and exactly
+    /// that request runs: nothing signed in after the dialog opened is added.
     private func logout(_ ids: [String]) {
         Task {
-            let plans = await model.plan(ids: ids)
-            guard !plans.isEmpty, Confirm.logout(plans: plans) else { return }
-            await model.logout(ids: ids, forceLocal: false)
+            guard let request = await model.prepare(ids: ids) else { return }
+            let plans = request.plans()
+            guard !plans.isEmpty else { return }
+            // e.g. a login only Verify sees, backed by an environment variable.
+            guard plans.contains(where: \.isActionable) else {
+                Confirm.nothingToDo(plans: plans)
+                return
+            }
+            guard Confirm.logout(plans: plans) else { return }
+            await model.execute(request, forceLocal: false)
 
-            let remaining = model.lastResults.filter { !$0.success }.map(\.id)
-            guard !remaining.isEmpty else { return }
-            let retry = await model.plan(ids: remaining)
-            if Confirm.forceLocal(plans: retry) {
-                await model.logout(ids: remaining, forceLocal: true)
+            let remaining = model.lastResults.filter { $0.remaining == .active || $0.remaining == .expired }.map(\.id)
+            guard !remaining.isEmpty, let retry = await model.prepare(ids: remaining) else { return }
+            if Confirm.forceLocal(plans: retry.plans()) {
+                await model.execute(retry, forceLocal: true)
             }
         }
     }

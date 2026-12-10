@@ -160,10 +160,15 @@ pub struct LogoutResult {
     pub delete_errors: Vec<String>,
     /// Status detected again after logout (ADR 0002: confirm nothing remains).
     pub remaining: Status,
+    /// Set when nothing was run or deleted, with the reason (e.g. no session
+    /// in local files, or the CLI is not installed without `--force-local`).
+    pub skipped: Option<String>,
 }
 
 impl LogoutResult {
+    /// Something was done and no session remains. A logout that did nothing
+    /// is never reported as a success.
     pub fn success(&self) -> bool {
-        !self.remaining.has_session()
+        self.skipped.is_none() && !self.remaining.has_session()
     }
 }

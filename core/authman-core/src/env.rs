@@ -56,6 +56,11 @@ impl Env {
         self
     }
 
+    /// Directories searched for CLIs, also passed to them as `PATH`.
+    pub fn search_path(&self) -> &[PathBuf] {
+        &self.path
+    }
+
     pub fn home(&self) -> &Path {
         &self.home
     }

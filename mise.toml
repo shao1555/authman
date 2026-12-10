@@ -29,17 +29,17 @@ depends = ["lint", "test"]
 [tasks.authman]
 description = "Run the authman CLI with the given arguments (e.g. mise run authman status --verify)"
 dir = "{{config_root}}/core"
-run = "cargo run -q --"
+run = "cargo run -q -p authman-cli --"
 
 [tasks.status]
 description = "authman status"
 dir = "{{config_root}}/core"
-run = "cargo run -q -- status"
+run = "cargo run -q -p authman-cli -- status"
 
 [tasks.dry-run]
 description = "authman logout --all --dry-run"
 dir = "{{config_root}}/core"
-run = "cargo run -q -- logout --all --dry-run"
+run = "cargo run -q -p authman-cli -- logout --all --dry-run"
 
 [tasks."macos:core"]
 description = "Build authman-ffi and generate the Swift bindings + xcframework"

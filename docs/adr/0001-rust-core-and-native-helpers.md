@@ -16,7 +16,7 @@ Date: 2026-12-10 / Status: Accepted
 - **All logic lives in Rust (`core/`)**: provider definitions, session detection, logout execution, configuration loading and output data types are shared across OSes.
 - **Helper Apps use `uniffi`**. `authman-core` is bound to Swift (macOS) and C# (Windows, via `uniffi-bindgen-cs`) with `uniffi`; Linux (Rust + GTK4) links it directly without bindings.
 - **The `uniffi` bindings live in a separate crate, `authman-ffi`**. `authman-core` has no `uniffi` dependency, and its types stay plain Rust; `authman-ffi` mirrors them as `uniffi::Record` / `uniffi::Enum` types with FFI-friendly fields (paths as strings, times as `SystemTime`) and exposes one object, `AuthmanClient`. `authman-ffi` also carries the `uniffi-bindgen` binary behind its `bindgen` feature.
-- **The FFI takes provider ids, never plans**: `AuthmanClient::logout(ids, force_local)` plans and runs inside Rust, so the commands to run and the files to delete always come from `authman-core`, never from the caller (ADR 0003).
+- **Logout plans stay inside Rust**: `AuthmanClient::prepare_logout(ids)` returns an opaque `LogoutRequest` object. The caller can read its plans to show them, and passes the same object to `execute_logout(request, force_local)`. `LogoutRequest` has no foreign constructor, so the commands to run and the files to delete always come from `authman-core`, never from the caller (ADR 0003). And exactly the plan the user confirmed runs: a session signed in after the confirmation opened is not added.
 - **Helper Apps are thin, built with each OS's standard UI toolkit**. No Chromium, Electron or WebView.
 - **The license is MIT**.
 

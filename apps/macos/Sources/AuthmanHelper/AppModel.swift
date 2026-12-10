@@ -66,26 +66,24 @@ final class AppModel {
         if verify { busyMessage = nil }
     }
 
-    /// The commands and files a logout would touch, for the confirmation.
-    func plan(ids: [String]) async -> [LogoutPlan] {
-        guard let client else { return [] }
+    /// Plan a logout. The returned request holds the plan inside Rust; show
+    /// its `plans()` to the user and pass the same request to `execute`, so
+    /// exactly what was confirmed runs.
+    func prepare(ids: [String]) async -> LogoutRequest? {
+        guard let client else { return nil }
         do {
-            return try await Task.detached { try client.planLogout(ids: ids) }.value
+            return try await Task.detached { try client.prepareLogout(ids: ids) }.value
         } catch {
             errorMessage = error.localizedDescription
-            return []
+            return nil
         }
     }
 
-    func logout(ids: [String], forceLocal: Bool) async {
+    func execute(_ request: LogoutRequest, forceLocal: Bool) async {
         guard let client else { return }
         busyMessage = "Logging out…"
         errorMessage = nil
-        do {
-            lastResults = try await Task.detached { try client.logout(ids: ids, forceLocal: forceLocal) }.value
-        } catch {
-            errorMessage = error.localizedDescription
-        }
+        lastResults = await Task.detached { client.executeLogout(request: request, forceLocal: forceLocal) }.value
         busyMessage = nil
         await refresh()
     }

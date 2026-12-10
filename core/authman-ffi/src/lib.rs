@@ -87,6 +87,8 @@ pub struct LogoutResult {
     pub deleted_files: Vec<String>,
     pub delete_errors: Vec<String>,
     pub remaining: Status,
+    /// Set when nothing was run or deleted, with the reason.
+    pub skipped: Option<String>,
     pub success: bool,
 }
 
@@ -157,6 +159,7 @@ impl From<core::LogoutResult> for LogoutResult {
             deleted_files: r.deleted_files.iter().map(|f| path_str(f)).collect(),
             delete_errors: r.delete_errors,
             remaining: r.remaining.into(),
+            skipped: r.skipped,
         }
     }
 }
@@ -182,19 +185,32 @@ impl AuthmanClient {
         self.inner.status(StatusOptions { verify }).into_iter().map(Into::into).collect()
     }
 
-    /// Plans for the given ids, or for every provider with a session when empty.
-    pub fn plan_logout(&self, ids: Vec<String>) -> Result<Vec<LogoutPlan>, AuthmanError> {
-        self.inner
-            .plan_logout(&ids)
-            .map(|plans| plans.into_iter().map(Into::into).collect())
-            .map_err(|message| AuthmanError::InvalidArgument { message })
+    /// Plan a logout for the given ids (every provider with a session when
+    /// empty). Show `LogoutRequest::plans()` to the user, then pass the same
+    /// request to `execute_logout`.
+    pub fn prepare_logout(&self, ids: Vec<String>) -> Result<Arc<LogoutRequest>, AuthmanError> {
+        let plans = self.inner.plan_logout(&ids).map_err(|message| AuthmanError::InvalidArgument { message })?;
+        Ok(Arc::new(LogoutRequest { plans }))
     }
 
-    /// Log out of the given providers (every provider with a session when
-    /// empty). Takes ids rather than plans so that commands and file paths
-    /// always come from authman-core, never from the caller.
-    pub fn logout(&self, ids: Vec<String>, force_local: bool) -> Result<Vec<LogoutResult>, AuthmanError> {
-        let plans = self.inner.plan_logout(&ids).map_err(|message| AuthmanError::InvalidArgument { message })?;
-        Ok(self.inner.execute_logout(&plans, LogoutOptions { force_local }).into_iter().map(Into::into).collect())
+    /// Run exactly the plans in `request`: the ones the user confirmed, not a
+    /// fresh plan that may include sessions signed in since.
+    pub fn execute_logout(&self, request: Arc<LogoutRequest>, force_local: bool) -> Vec<LogoutResult> {
+        self.inner.execute_logout(&request.plans, LogoutOptions { force_local }).into_iter().map(Into::into).collect()
+    }
+}
+
+/// A logout plan held in Rust. It has no constructor on the foreign side, so
+/// the commands it runs and the files it deletes always come from
+/// authman-core (ADR 0003), and the caller can only read them.
+#[derive(uniffi::Object)]
+pub struct LogoutRequest {
+    plans: Vec<core::LogoutPlan>,
+}
+
+#[uniffi::export]
+impl LogoutRequest {
+    pub fn plans(&self) -> Vec<LogoutPlan> {
+        self.plans.iter().cloned().map(Into::into).collect()
     }
 }

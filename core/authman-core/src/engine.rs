@@ -3,6 +3,7 @@
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use wait_timeout::ChildExt;
@@ -14,6 +15,14 @@ use crate::providers;
 
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(20);
 const LOGOUT_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long to keep reading stdout after the child exits. A grandchild that
+/// inherited the pipe must not keep us waiting for EOF.
+const STDOUT_GRACE: Duration = Duration::from_secs(2);
+
+/// Plan reason when a provider has no session in its local files, e.g. when
+/// only `--verify` found a login backed by an environment variable.
+pub const NO_SESSION: &str = "no login session in local credential files; nothing for authman to log out \
+(credentials from environment variables or external stores are not managed by authman)";
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StatusOptions {
@@ -129,13 +138,23 @@ impl Authman {
             let installed = report.installed;
             let commands =
                 if report.status.has_session() { p.logout_commands(&self.env, &report.sessions) } else { Vec::new() };
-            let blocked = (!installed && !commands.is_empty())
-                .then(|| format!("`{}` is not on PATH; only --force-local can clean up", p.binary()));
+            let blocked = if !report.status.has_session() {
+                Some(NO_SESSION.to_string())
+            } else if !installed && !commands.is_empty() {
+                Some(format!("`{}` is not on PATH; only --force-local can clean up", p.binary()))
+            } else {
+                None
+            };
             plans.push(LogoutPlan {
                 id: p.id().into(),
                 name: p.name().into(),
                 commands,
-                local_files: crate::util::existing(p.local_token_files(&self.env)),
+                // Files are only ever deleted while a session remains.
+                local_files: if report.status.has_session() {
+                    crate::util::existing(p.local_token_files(&self.env))
+                } else {
+                    Vec::new()
+                },
                 blocked,
             });
         }
@@ -178,6 +197,8 @@ impl Authman {
                     }
                     remaining = self.report(p, StatusOptions::default()).status;
                 }
+                let skipped = (steps.is_empty() && deleted_files.is_empty())
+                    .then(|| plan.blocked.clone().unwrap_or_else(|| "nothing to run".into()));
                 LogoutResult {
                     id: plan.id.clone(),
                     name: plan.name.clone(),
@@ -185,6 +206,7 @@ impl Authman {
                     deleted_files,
                     delete_errors,
                     remaining,
+                    skipped,
                 }
             })
             .collect()
@@ -194,7 +216,13 @@ impl Authman {
     /// only checked for being non-empty (ADR 0003: may contain tokens).
     fn run(&self, cmd: &CommandSpec, timeout: Duration, want_stdout: bool) -> Result<(Option<i32>, bool), String> {
         let bin = self.env.find_binary(&cmd.program).ok_or_else(|| format!("`{}` not found on PATH", cmd.program))?;
-        let mut child = Command::new(bin)
+        let mut command = Command::new(bin);
+        // The child must see the same search path we used to find it, or an
+        // `#!/usr/bin/env node` shebang fails under a GUI app's minimal PATH.
+        if let Ok(path) = std::env::join_paths(self.env.search_path()) {
+            command.env("PATH", path);
+        }
+        let mut child = command
             .args(&cmd.args)
             .stdin(Stdio::null())
             .stdout(if want_stdout { Stdio::piped() } else { Stdio::null() })
@@ -203,13 +231,23 @@ impl Authman {
             .map_err(|e| format!("failed to start: {}", e.kind()))?;
 
         let reader = child.stdout.take().map(|mut out| {
+            let (tx, rx) = mpsc::channel();
             std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = out.read_to_end(&mut buf);
-                let nonempty = buf.iter().any(|b| !b.is_ascii_whitespace());
-                buf.fill(0);
-                nonempty
-            })
+                // Stop at the first non-whitespace byte: that is all we need,
+                // and it avoids holding the output (ADR 0003).
+                let mut byte = [0u8; 1];
+                let mut nonempty = false;
+                while let Ok(1) = out.read(&mut byte) {
+                    if !byte[0].is_ascii_whitespace() {
+                        nonempty = true;
+                        break;
+                    }
+                }
+                let _ = tx.send(nonempty);
+                // Keep draining so the child never blocks on a full pipe.
+                let _ = std::io::copy(&mut out, &mut std::io::sink());
+            });
+            rx
         });
 
         let status = match child.wait_timeout(timeout).map_err(|e| e.kind().to_string())? {
@@ -220,7 +258,7 @@ impl Authman {
                 return Err(format!("timed out after {}s", timeout.as_secs()));
             }
         };
-        let nonempty = reader.map(|h| h.join().unwrap_or(false)).unwrap_or(false);
+        let nonempty = reader.map(|rx| rx.recv_timeout(STDOUT_GRACE).unwrap_or(false)).unwrap_or(false);
         Ok((status.code(), nonempty))
     }
 }
