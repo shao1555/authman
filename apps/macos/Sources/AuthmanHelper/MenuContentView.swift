@@ -258,9 +258,14 @@ struct LoginRow: View {
     /// Targets still logged in according to the local files would be
     /// remembered again at the next refresh, so Forget is not offered for
     /// them, nor for the whole provider while it is logged in (ADR 0005).
+    /// When the files cannot be read (`signedIn == nil`), nothing is offered.
     private var forgettable: [String] {
-        known.targets.filter { !known.signedInTargets.contains($0) }
+        guard known.signedIn != nil else { return [] }
+        return known.targets.filter { !known.signedInTargets.contains($0) }
     }
+
+    /// The whole provider can be forgotten: confirmed logged out.
+    private var forgettableAll: Bool { known.signedIn == false }
 
     var body: some View {
         HStack(spacing: 8) {
@@ -268,7 +273,7 @@ struct LoginRow: View {
             Text(known.name)
             Spacer(minLength: 4)
             if known.targets.isEmpty {
-                if known.signedIn {
+                if !forgettableAll {
                     Button("Log In") { onLogin(nil) }
                         .controlSize(.small)
                         .fixedSize()
@@ -290,13 +295,13 @@ struct LoginRow: View {
                     ForEach(known.targets, id: \.self) { target in
                         Button("\(known.targetKind): \(target)") { onLogin(target) }
                     }
-                    if !forgettable.isEmpty || !known.signedIn {
+                    if !forgettable.isEmpty || forgettableAll {
                         Divider()
                         Menu("Forget") {
                             ForEach(forgettable, id: \.self) { target in
                                 Button("\(known.targetKind): \(target)") { onForget(target) }
                             }
-                            if !known.signedIn {
+                            if forgettableAll {
                                 if !forgettable.isEmpty { Divider() }
                                 Button("All of \(known.name)") { onForget(nil) }
                             }

@@ -101,8 +101,9 @@ pub struct KnownLogin {
     /// Empty: log in with the CLI's default.
     pub targets: Vec<String>,
     /// Still logged in according to the local files: Forget the whole
-    /// provider is refused until it is logged out.
-    pub signed_in: bool,
+    /// provider is refused until it is logged out. Null: the files could not
+    /// be read, so it is unknown and every Forget is refused.
+    pub signed_in: Option<bool>,
     /// Targets still logged in; Forget is refused for them.
     pub signed_in_targets: Vec<String>,
 }

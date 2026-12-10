@@ -247,7 +247,7 @@ fn forget_is_refused_while_a_session_would_be_remembered_again() {
     app.remember(&reports).unwrap();
 
     let known = app.known_logins().unwrap();
-    assert!(known[0].signed_in);
+    assert_eq!(known[0].signed_in, Some(true));
     assert_eq!(known[0].signed_in_targets, ["https://registry.npmjs.org/"]);
 
     let err = app.forget("npm", None).unwrap_err();
@@ -260,8 +260,38 @@ fn forget_is_refused_while_a_session_would_be_remembered_again() {
     // Logged out: the token is gone, so Forget sticks.
     write(home.path(), ".npmrc", "");
     let known = app.known_logins().unwrap();
-    assert!(!known[0].signed_in && known[0].signed_in_targets.is_empty());
+    assert_eq!(known[0].signed_in, Some(false));
+    assert!(known[0].signed_in_targets.is_empty());
     assert!(app.forget("npm", None).unwrap());
     seen(&app);
     assert!(app.known_logins().unwrap().is_empty(), "added back after Forget");
+}
+
+/// Review: a credential file that cannot be parsed is not a logout. Forget is
+/// refused and the entry kept, and the listing says the state is unknown.
+#[test]
+fn forget_is_refused_when_the_credentials_cannot_be_read() {
+    let home = tempfile::tempdir().unwrap();
+    let creds = ".terraform.d/credentials.tfrc.json";
+    write(home.path(), creds, r#"{"credentials":{"app.terraform.io":{"token":"SECRET"}}}"#);
+    let app = app(home.path());
+    seen(&app);
+    assert_eq!(app.known_logins().unwrap()[0].targets, ["app.terraform.io"]);
+
+    write(home.path(), creds, "{ not json");
+    let known = app.known_logins().unwrap();
+    assert_eq!(known[0].signed_in, None, "unknown, not logged out");
+    for target in [None, Some("app.terraform.io")] {
+        let err = app.forget("terraform", target).unwrap_err();
+        assert!(err.contains("cannot tell whether"), "{err}");
+        assert!(!err.contains("SECRET"), "{err}");
+    }
+    assert_eq!(app.known_logins().unwrap()[0].targets, ["app.terraform.io"], "entry kept");
+
+    // An actual logout: the file is gone, so Forget succeeds and sticks.
+    fs::remove_file(home.path().join(creds)).unwrap();
+    assert_eq!(app.known_logins().unwrap()[0].signed_in, Some(false));
+    assert!(app.forget("terraform", None).unwrap());
+    seen(&app);
+    assert!(app.known_logins().unwrap().is_empty());
 }
