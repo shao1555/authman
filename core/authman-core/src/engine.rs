@@ -329,16 +329,24 @@ fn wait_and_peek(child: &mut std::process::Child, timeout: Duration) -> Result<(
     let reader = child.stdout.take().map(|mut out| {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
+            // Report on the first non-whitespace byte, then keep draining so
+            // the child never blocks on a full pipe. A descendant holding the
+            // pipe open must not delay or erase a result already seen.
             let mut buf = [0u8; 4096];
-            let mut nonempty = false;
+            let mut sent = false;
             while let Ok(n) = out.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
-                nonempty |= buf[..n].iter().any(|b| !b.is_ascii_whitespace());
+                if !sent && buf[..n].iter().any(|b| !b.is_ascii_whitespace()) {
+                    let _ = tx.send(true);
+                    sent = true;
+                }
                 buf[..n].fill(0);
             }
-            let _ = tx.send(nonempty);
+            if !sent {
+                let _ = tx.send(false);
+            }
         });
         rx
     });
