@@ -197,7 +197,16 @@ fn logout_plan_without_binaries_is_blocked_and_keeps_config() {
     let plans = app(home.path()).plan_logout(&[]).unwrap();
 
     let aws = plans.iter().find(|p| p.id == "aws").unwrap();
-    assert!(aws.blocked.is_some());
+    assert_eq!(aws.blocked.as_deref(), Some("`aws` is not on PATH; only --force-local can clean up"));
+
+    // Review: a session on disk with the CLI missing must say so, not claim
+    // there is no session. npm's .npmrc is configuration, so no files.
+    let npm = plans.iter().find(|p| p.id == "npm").unwrap();
+    assert!(npm.local_files.is_empty());
+    assert_eq!(
+        npm.blocked.as_deref(),
+        Some("`npm` is not on PATH, and authman has no token files it may delete for this provider")
+    );
     assert!(aws.local_files.iter().all(|f| f.to_string_lossy().contains("/cache/")));
 
     // Configuration files are never deletion targets (ADR 0002, section 3).
@@ -231,7 +240,80 @@ fn force_local_deletes_token_files_only() {
 }
 
 #[test]
+fn unknown_status_plan_gives_the_detection_error() {
+    let home = tempfile::tempdir().unwrap();
+    write(home.path(), ".docker/config.json", "{ not json");
+    let plans = app(home.path()).plan_logout(&["docker".into()]).unwrap();
+    let blocked = plans[0].blocked.as_deref().unwrap();
+    assert!(blocked.starts_with("status could not be determined: unrecognized format"), "{blocked}");
+}
+
+#[test]
 fn unknown_provider_is_rejected() {
     let home = tempfile::tempdir().unwrap();
     assert!(app(home.path()).plan_logout(&["nope".into()]).is_err());
+}
+
+/// Write an executable script.
+#[cfg(unix)]
+fn script(dir: &Path, name: &str, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(dir).unwrap();
+    let p = dir.join(name);
+    fs::write(&p, body).unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Review #3: a CLI found through an extra PATH directory must also see that
+/// directory, e.g. Homebrew's `npm` with an `#!/usr/bin/env node` shebang.
+#[cfg(unix)]
+#[test]
+fn child_processes_get_the_search_path() {
+    let home = tempfile::tempdir().unwrap();
+    write(home.path(), ".config/gh/hosts.yml", "github.com:\n    user: octocat\n");
+    let (cli_dir, interp_dir) = (home.path().join("cli"), home.path().join("interp"));
+    script(&cli_dir, "gh", "#!/usr/bin/env authman-test-interp\n");
+    script(&interp_dir, "authman-test-interp", "#!/bin/sh\nexit 0\n");
+
+    let env = Env::for_home(home.path()).with_path(vec![cli_dir, interp_dir]);
+    let app = Authman::with(env, providers::builtin());
+    let plans = app.plan_logout(&["gh".into()]).unwrap();
+    let results = app.execute_logout(&plans, authman_core::LogoutOptions::default());
+    let step = &results[0].steps[0];
+    assert!(step.success, "{step:?}");
+}
+
+/// A background process that inherits stdout must not stall `--verify`
+/// until it exits.
+#[cfg(unix)]
+#[test]
+fn verify_does_not_wait_for_grandchildren() {
+    let home = tempfile::tempdir().unwrap();
+    let bin = home.path().join("bin");
+    script(&bin, "npm", "#!/bin/sh\necho alice\n/bin/sleep 10 &\nexit 0\n");
+    let app = Authman::with(Env::for_home(home.path()).with_path(vec![bin]), providers::builtin());
+
+    let start = std::time::Instant::now();
+    let reports = app.status(StatusOptions { verify: true });
+    assert!(start.elapsed() < std::time::Duration::from_secs(5), "took {:?}", start.elapsed());
+    assert_eq!(by_id(&reports, "npm").verified, Some(true));
+}
+
+/// Review #5: a provider without a session in local files (e.g. one only
+/// `--verify` sees, backed by an environment variable) plans nothing and
+/// its logout is never reported as a success.
+#[test]
+fn logout_without_local_session_is_not_success() {
+    let home = tempfile::tempdir().unwrap();
+    write(home.path(), ".npmrc", "//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n");
+    let app = app(home.path());
+
+    let plans = app.plan_logout(&["npm".into()]).unwrap();
+    assert_eq!(plans.len(), 1);
+    assert!(plans[0].commands.is_empty() && plans[0].local_files.is_empty());
+    assert_eq!(plans[0].blocked.as_deref(), Some(authman_core::engine::NO_SESSION));
+
+    let results = app.execute_logout(&plans, authman_core::LogoutOptions { force_local: true });
+    assert!(!results[0].success());
+    assert_eq!(results[0].skipped.as_deref(), Some(authman_core::engine::NO_SESSION));
 }

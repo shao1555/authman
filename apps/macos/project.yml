@@ -1,0 +1,43 @@
+# XcodeGen spec. Generate the project with `mise run macos:project`;
+# AuthmanHelper.xcodeproj and Generated/ are not committed (ADR 0004).
+name: AuthmanHelper
+options:
+  bundleIdPrefix: io.github.shao1555
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ARCHS: arm64
+targets:
+  AuthmanHelper:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources
+      - path: Generated/authman_ffi.swift
+        group: Generated
+    dependencies:
+      - framework: Generated/AuthmanFFI.xcframework
+        embed: false
+    info:
+      path: Generated/Info.plist
+      properties:
+        CFBundleDisplayName: authman
+        CFBundleName: authman
+        LSUIElement: true
+        LSApplicationCategoryType: public.app-category.developer-tools
+        NSHumanReadableCopyright: "Copyright (c) 2026 Sho Sawada. MIT License."
+    settings:
+      base:
+        PRODUCT_NAME: authman
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.shao1555.authman
+        # Needs to run other CLIs and read ~/.aws, ~/.azure, ... (ADR 0001).
+        ENABLE_APP_SANDBOX: NO
+        ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+        ENABLE_USER_SCRIPT_SANDBOXING: YES

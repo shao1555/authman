@@ -3,8 +3,11 @@
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+#[cfg(not(unix))]
+use std::sync::mpsc;
 use std::time::Duration;
 
+#[cfg(not(unix))]
 use wait_timeout::ChildExt;
 
 use crate::env::Env;
@@ -14,6 +17,14 @@ use crate::providers;
 
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(20);
 const LOGOUT_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long to keep reading stdout after the child exits. A grandchild that
+/// inherited the pipe must not keep us waiting for EOF.
+const STDOUT_GRACE: Duration = Duration::from_secs(2);
+
+/// Plan reason when a provider has no session in its local files, e.g. when
+/// only `--verify` found a login backed by an environment variable.
+pub const NO_SESSION: &str = "no login session in local credential files; nothing for authman to log out \
+(credentials from environment variables or external stores are not managed by authman)";
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StatusOptions {
@@ -126,18 +137,25 @@ impl Authman {
             if ids.is_empty() && !report.status.has_session() {
                 continue;
             }
-            let installed = report.installed;
             let commands =
                 if report.status.has_session() { p.logout_commands(&self.env, &report.sessions) } else { Vec::new() };
-            let blocked = (!installed && !commands.is_empty())
-                .then(|| format!("`{}` is not on PATH; only --force-local can clean up", p.binary()));
-            plans.push(LogoutPlan {
-                id: p.id().into(),
-                name: p.name().into(),
-                commands,
-                local_files: crate::util::existing(p.local_token_files(&self.env)),
-                blocked,
-            });
+            // Files are only ever deleted while a session remains.
+            let local_files = if report.status.has_session() {
+                crate::util::existing(p.local_token_files(&self.env))
+            } else {
+                Vec::new()
+            };
+            let blocked = match (report.status, &report.reason) {
+                (Status::Unknown, Some(reason)) => Some(format!("status could not be determined: {reason}")),
+                (s, _) if !s.has_session() => Some(NO_SESSION.to_string()),
+                _ if report.installed || commands.is_empty() => None,
+                _ if local_files.is_empty() => Some(format!(
+                    "`{}` is not on PATH, and authman has no token files it may delete for this provider",
+                    p.binary()
+                )),
+                _ => Some(format!("`{}` is not on PATH; only --force-local can clean up", p.binary())),
+            };
+            plans.push(LogoutPlan { id: p.id().into(), name: p.name().into(), commands, local_files, blocked });
         }
         Ok(plans)
     }
@@ -178,6 +196,8 @@ impl Authman {
                     }
                     remaining = self.report(p, StatusOptions::default()).status;
                 }
+                let skipped = (steps.is_empty() && deleted_files.is_empty())
+                    .then(|| plan.blocked.clone().unwrap_or_else(|| "nothing to run".into()));
                 LogoutResult {
                     id: plan.id.clone(),
                     name: plan.name.clone(),
@@ -185,6 +205,7 @@ impl Authman {
                     deleted_files,
                     delete_errors,
                     remaining,
+                    skipped,
                 }
             })
             .collect()
@@ -194,7 +215,13 @@ impl Authman {
     /// only checked for being non-empty (ADR 0003: may contain tokens).
     fn run(&self, cmd: &CommandSpec, timeout: Duration, want_stdout: bool) -> Result<(Option<i32>, bool), String> {
         let bin = self.env.find_binary(&cmd.program).ok_or_else(|| format!("`{}` not found on PATH", cmd.program))?;
-        let mut child = Command::new(bin)
+        let mut command = Command::new(bin);
+        // The child must see the same search path we used to find it, or an
+        // `#!/usr/bin/env node` shebang fails under a GUI app's minimal PATH.
+        if let Ok(path) = std::env::join_paths(self.env.search_path()) {
+            command.env("PATH", path);
+        }
+        let mut child = command
             .args(&cmd.args)
             .stdin(Stdio::null())
             .stdout(if want_stdout { Stdio::piped() } else { Stdio::null() })
@@ -202,27 +229,137 @@ impl Authman {
             .spawn()
             .map_err(|e| format!("failed to start: {}", e.kind()))?;
 
-        let reader = child.stdout.take().map(|mut out| {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = out.read_to_end(&mut buf);
-                let nonempty = buf.iter().any(|b| !b.is_ascii_whitespace());
-                buf.fill(0);
-                nonempty
-            })
-        });
+        wait_and_peek(&mut child, timeout)
+    }
+}
 
-        let status = match child.wait_timeout(timeout).map_err(|e| e.kind().to_string())? {
-            Some(s) => s,
-            None => {
+/// Wait for the child, draining its stdout (if piped) without keeping it, and
+/// report the exit code and whether stdout had any non-whitespace byte.
+///
+/// Everything happens on the calling thread with non-blocking reads, and the
+/// pipe is closed before returning. A grandchild that inherited stdout can
+/// keep the pipe open indefinitely; we stop reading `STDOUT_GRACE` after the
+/// child exits, so nothing (thread or file descriptor) outlives this call.
+#[cfg(unix)]
+fn wait_and_peek(child: &mut std::process::Child, timeout: Duration) -> Result<(Option<i32>, bool), String> {
+    use std::os::fd::AsRawFd;
+    use std::time::Instant;
+
+    const POLL: Duration = Duration::from_millis(20);
+    let deadline = Instant::now() + timeout;
+    let mut out = child.stdout.take();
+    if let Some(o) = &out {
+        set_nonblocking(o.as_raw_fd()).map_err(|e| e.kind().to_string())?;
+    }
+    let mut nonempty = false;
+    let mut exited: Option<(Option<i32>, Instant)> = None;
+
+    loop {
+        if let Some(o) = out.as_mut() {
+            match drain(o, &mut nonempty) {
+                Drained::Eof => out = None,
+                Drained::WouldBlock => {}
+            }
+        }
+        if exited.is_none()
+            && let Some(status) = child.try_wait().map_err(|e| e.kind().to_string())?
+        {
+            exited = Some((status.code(), Instant::now()));
+        }
+        match exited {
+            // Done once stdout is closed, the answer is known, or the grace ends.
+            Some((code, at)) if out.is_none() || nonempty || at.elapsed() >= STDOUT_GRACE => {
+                return Ok((code, nonempty));
+            }
+            Some(_) => {}
+            None if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!("timed out after {}s", timeout.as_secs()));
             }
-        };
-        let nonempty = reader.map(|h| h.join().unwrap_or(false)).unwrap_or(false);
-        Ok((status.code(), nonempty))
+            None => {}
+        }
+        std::thread::sleep(POLL);
     }
+    // `out` is dropped (closed) on every return path.
+}
+
+#[cfg(unix)]
+enum Drained {
+    Eof,
+    WouldBlock,
+}
+
+/// Read whatever is available, noting non-whitespace. Bytes are inspected in
+/// a stack buffer and zeroed, never kept (ADR 0003).
+#[cfg(unix)]
+fn drain(out: &mut std::process::ChildStdout, nonempty: &mut bool) -> Drained {
+    let mut buf = [0u8; 4096];
+    // At most 1 MiB per call, so a child that writes nonstop cannot keep us
+    // from checking the deadline.
+    for _ in 0..256 {
+        match out.read(&mut buf) {
+            Ok(0) => return Drained::Eof,
+            Ok(n) => {
+                *nonempty |= buf[..n].iter().any(|b| !b.is_ascii_whitespace());
+                buf[..n].fill(0);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Drained::WouldBlock,
+            Err(_) => return Drained::Eof,
+        }
+    }
+    Drained::WouldBlock
+}
+
+#[cfg(unix)]
+fn set_nonblocking(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    // SAFETY: `fd` is a valid, open descriptor owned by the caller's ChildStdout.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Fallback without non-blocking pipes: a reader thread. The caller's wait is
+/// bounded, but the thread can outlive it while a grandchild holds stdout.
+#[cfg(not(unix))]
+fn wait_and_peek(child: &mut std::process::Child, timeout: Duration) -> Result<(Option<i32>, bool), String> {
+    let reader = child.stdout.take().map(|mut out| {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            // Report on the first non-whitespace byte, then keep draining so
+            // the child never blocks on a full pipe. A descendant holding the
+            // pipe open must not delay or erase a result already seen.
+            let mut buf = [0u8; 4096];
+            let mut sent = false;
+            while let Ok(n) = out.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if !sent && buf[..n].iter().any(|b| !b.is_ascii_whitespace()) {
+                    let _ = tx.send(true);
+                    sent = true;
+                }
+                buf[..n].fill(0);
+            }
+            if !sent {
+                let _ = tx.send(false);
+            }
+        });
+        rx
+    });
+    let status = match child.wait_timeout(timeout).map_err(|e| e.kind().to_string())? {
+        Some(s) => s,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("timed out after {}s", timeout.as_secs()));
+        }
+    };
+    let nonempty = reader.map(|rx| rx.recv_timeout(STDOUT_GRACE).unwrap_or(false)).unwrap_or(false);
+    Ok((status.code(), nonempty))
 }
 
 impl Default for Authman {

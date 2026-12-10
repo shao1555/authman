@@ -198,7 +198,9 @@ fn print_results(results: &[LogoutResult], force_local: bool) {
         for e in &r.delete_errors {
             println!("   failed to delete {e}");
         }
-        if !r.success() && !force_local {
+        if let Some(reason) = &r.skipped {
+            println!("   nothing was done: {reason}");
+        } else if !r.success() && !force_local {
             println!("   a session remains; retry with --force-local to delete its token files");
         }
     }

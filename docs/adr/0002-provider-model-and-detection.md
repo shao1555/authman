@@ -36,6 +36,8 @@ Each provider returns one of these statuses.
 | `gh` | `gh auth status` | exit code 0 |
 | `npm` | `npm whoami` (default registry only) | exit code 0 and non-empty output |
 
+  Status commands run with a timeout. Their stdout is drained without being kept, and reading stops at most 2 seconds after the command exits, even if a background process it started still holds the pipe. On Unix the pipe is closed before the call returns, so nothing (thread or file descriptor) outlives it; this matters for the long-running Helper App. The non-Unix fallback reads on a separate thread, which can outlive the call while such a background process holds the pipe; it reports output as soon as it sees the first non-whitespace byte, so the result does not depend on when the pipe closes.
+
   These have none: `aws` (`aws sts get-caller-identity` only checks the default profile), `gcloud-adc` and `stripe` (their only commands print tokens), `firebase` and `wrangler` (exit 0 even when logged out), `terraform` and `docker` (no status command).
 
 ### 2.1 Credentials passed in environment variables are only shown
@@ -55,6 +57,7 @@ Each provider returns one of these statuses.
 - **For `az`, also run `az account clear` after `az logout`**: after running `az logout --username <user>` for each account, `az account clear` also removes the subscription list in `azureProfile.json`. With `az logout` alone, subscriptions of accounts whose tokens are gone remain, and the user still looks logged in to `az account list` and other tools. `az account clear` removes only the subscription cache and tokens; settings such as `~/.azure/config` are kept.
 - **Configuration files are never deleted**: configuration and profile settings such as `~/.aws/config` and `~/.gitconfig` are out of scope; only **login sessions, tokens and caches** are handled.
 - **Dry run**: `authman logout --all --dry-run` shows in advance what would be run and deleted.
+- **A logout that did nothing is not a success**: when a provider has no session in its local files, its plan has no commands and no files and says why. The result is reported as skipped, with the reason, never as a successful logout.
 - **Offline / fallback**: if an official command fails (network error, etc.), files are not deleted automatically; the failure is reported as an error, and local caches are deleted only with an explicit option (e.g. `--force-local`).
 
 ### 4. Hybrid of built-in and custom definitions

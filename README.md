@@ -24,6 +24,18 @@ authman logout aws --force-local  # if a session remains after the official comm
 authman providers                 # supported providers
 ```
 
+## macOS menu bar app
+
+`apps/macos` is a menu bar app built on the same core ([ADR 0004](docs/adr/0004-macos-helper-app.md)).
+It shows a key icon with the number of active sessions, lists each provider's sessions and expiry,
+and logs out of one provider or all of them, showing the official commands before anything runs.
+
+```sh
+mise run macos:run   # build the Rust core, generate the Xcode project, build, and launch
+```
+
+Requires Xcode and macOS 14 or later (Apple silicon for now). There is no signed release yet.
+
 ## Supported providers (v0.1)
 
 | id | Reads | Logout | `--verify` | Deleted by `--force-local` |
@@ -51,6 +63,7 @@ mise run test                    # checks every provider against a fake home dir
 mise run status                  # = authman status
 mise run dry-run                 # = authman logout --all --dry-run
 mise run authman status --verify # run authman with any arguments
+mise run macos:build             # build the macOS app (Rust core + XcodeGen + xcodebuild)
 mise tasks                       # list the tasks
 ```
 
