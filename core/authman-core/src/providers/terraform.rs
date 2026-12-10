@@ -53,6 +53,22 @@ impl Provider for Terraform {
         Ok(d)
     }
 
+    fn login_target_kind(&self) -> &'static str {
+        "Host"
+    }
+
+    fn login_targets(&self, _env: &Env, sessions: &[Session]) -> Vec<String> {
+        sessions.iter().filter_map(|s| s.scope.clone()).collect()
+    }
+
+    fn login_command(&self, target: Option<&str>) -> CommandSpec {
+        let mut args: Vec<&str> = vec!["login"];
+        if let Some(t) = target {
+            args.extend([t]);
+        }
+        CommandSpec::new("terraform", args)
+    }
+
     fn logout_commands(&self, _env: &Env, sessions: &[Session]) -> Vec<CommandSpec> {
         sessions
             .iter()

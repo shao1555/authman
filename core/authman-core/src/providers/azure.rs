@@ -118,6 +118,10 @@ impl Provider for Azure {
         })
     }
 
+    fn login_command(&self, _target: Option<&str>) -> CommandSpec {
+        CommandSpec::new("az", ["login"])
+    }
+
     fn logout_commands(&self, _env: &Env, sessions: &[Session]) -> Vec<CommandSpec> {
         let users: BTreeSet<&str> = sessions.iter().filter_map(|s| s.account.as_deref()).collect();
         let mut cmds: Vec<CommandSpec> =

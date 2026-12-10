@@ -92,6 +92,22 @@ pub struct LogoutResult {
     pub success: bool,
 }
 
+/// A provider authman has seen logged in (ADR 0005). No account names.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct KnownLogin {
+    pub id: String,
+    pub name: String,
+    pub target_kind: String,
+    /// Empty: log in with the CLI's default.
+    pub targets: Vec<String>,
+}
+
+impl From<core::KnownLogin> for KnownLogin {
+    fn from(k: core::KnownLogin) -> Self {
+        Self { id: k.id, name: k.name, target_kind: k.target_kind, targets: k.targets }
+    }
+}
+
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum AuthmanError {
     #[error("{message}")]
@@ -181,8 +197,36 @@ impl AuthmanClient {
         Arc::new(Self { inner: Authman::with(env, core::providers::builtin()) })
     }
 
+    /// Status of every provider. Providers with sessions in local files are
+    /// also remembered for `known_logins` (ADR 0005); failing to write that
+    /// list does not fail the status.
     pub fn status(&self, verify: bool) -> Vec<ProviderReport> {
-        self.inner.status(StatusOptions { verify }).into_iter().map(Into::into).collect()
+        let reports = self.inner.status(StatusOptions { verify });
+        let _ = self.inner.remember(&reports);
+        reports.into_iter().map(Into::into).collect()
+    }
+
+    /// Providers authman has seen logged in, with their remembered targets.
+    pub fn known_logins(&self) -> Result<Vec<KnownLogin>, AuthmanError> {
+        let known = self.inner.known_logins().map_err(|message| AuthmanError::InvalidArgument { message })?;
+        Ok(known.into_iter().map(Into::into).collect())
+    }
+
+    /// The shell-quoted official login command for a remembered provider and
+    /// target, to run in the user's terminal. Unremembered targets are refused.
+    pub fn login_command(&self, id: String, target: Option<String>) -> Result<String, AuthmanError> {
+        self.inner
+            .login_command(&id, target.as_deref())
+            .map(|c| c.to_string())
+            .map_err(|message| AuthmanError::InvalidArgument { message })
+    }
+
+    /// Forget a remembered target, or the whole provider when `target` is null.
+    pub fn forget_login(&self, id: String, target: Option<String>) -> Result<(), AuthmanError> {
+        self.inner
+            .forget(&id, target.as_deref())
+            .map(|_| ())
+            .map_err(|message| AuthmanError::InvalidArgument { message })
     }
 
     /// Plan a logout for the given ids (every provider with a session when

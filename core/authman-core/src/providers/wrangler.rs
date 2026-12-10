@@ -71,6 +71,10 @@ impl Provider for Wrangler {
         Ok(d)
     }
 
+    fn login_command(&self, _target: Option<&str>) -> CommandSpec {
+        CommandSpec::new("wrangler", ["login"])
+    }
+
     fn logout_commands(&self, _env: &Env, _sessions: &[Session]) -> Vec<CommandSpec> {
         vec![CommandSpec::new("wrangler", ["logout"])]
     }

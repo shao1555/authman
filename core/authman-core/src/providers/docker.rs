@@ -54,6 +54,22 @@ impl Provider for Docker {
         Ok(d)
     }
 
+    fn login_target_kind(&self) -> &'static str {
+        "Registry"
+    }
+
+    fn login_targets(&self, _env: &Env, sessions: &[Session]) -> Vec<String> {
+        sessions.iter().filter_map(|s| s.scope.clone()).collect()
+    }
+
+    fn login_command(&self, target: Option<&str>) -> CommandSpec {
+        let mut args: Vec<&str> = vec!["login"];
+        if let Some(t) = target {
+            args.extend([t]);
+        }
+        CommandSpec::new("docker", args)
+    }
+
     fn logout_commands(&self, _env: &Env, sessions: &[Session]) -> Vec<CommandSpec> {
         sessions.iter().filter_map(|s| s.scope.as_deref()).map(|r| CommandSpec::new("docker", ["logout", r])).collect()
     }

@@ -12,6 +12,11 @@ final class AppModel {
     private(set) var busyMessage: String?
     private(set) var lastResults: [LogoutResult] = []
     private(set) var errorMessage: String?
+    /// Providers authman has seen logged in (ADR 0005).
+    private(set) var knownLogins: [KnownLogin] = []
+    var terminal: TerminalApp = TerminalApp.preferred {
+        didSet { TerminalApp.preferred = terminal }
+    }
 
     private var client: AuthmanClient?
     private var timer: Timer?
@@ -30,8 +35,18 @@ final class AppModel {
         reports.filter { $0.status == .active || $0.status == .expired || $0.status == .unknown }
     }
 
+    /// Seen before, installed, and not active now: offered for login again.
+    var loginCandidates: [KnownLogin] {
+        knownLogins.filter { known in
+            guard let report = reports.first(where: { $0.id == known.id }) else { return false }
+            return report.installed && report.status != .active && report.status != .unknown
+        }
+    }
+
+    /// Logged out and never seen logged in, so no login is offered.
     var loggedOut: [ProviderReport] {
-        reports.filter { $0.status == .loggedOut }
+        let offered = Set(loginCandidates.map(\.id))
+        return reports.filter { $0.status == .loggedOut && !offered.contains($0.id) }
     }
 
     var activeCount: Int {
@@ -60,8 +75,13 @@ final class AppModel {
     func refresh(verify: Bool = false) async {
         guard let client else { return }
         if verify { busyMessage = "Verifying with each CLI…" }
-        let reports = await Task.detached { client.status(verify: verify) }.value
+        // `status` also records the logins it sees, so read the list after it.
+        let (reports, known) = await Task.detached {
+            let reports = client.status(verify: verify)
+            return (reports, (try? client.knownLogins()) ?? [])
+        }.value
         self.reports = reports
+        knownLogins = known
         lastUpdated = Date()
         if verify { busyMessage = nil }
     }
@@ -85,6 +105,32 @@ final class AppModel {
         errorMessage = nil
         lastResults = await Task.detached { client.executeLogout(request: request, forceLocal: forceLocal) }.value
         busyMessage = nil
+        await refresh()
+    }
+
+    // MARK: - Login (ADR 0005)
+
+    /// Open the official login command in the chosen terminal. authman-core
+    /// builds the command and accepts only remembered targets.
+    func login(id: String, target: String?) async {
+        guard let client else { return }
+        errorMessage = nil
+        do {
+            let command = try await Task.detached { try client.loginCommand(id: id, target: target) }.value
+            try terminal.open(command: command)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Remove a target, or the whole provider when `target` is nil, from the list.
+    func forget(id: String, target: String?) async {
+        guard let client else { return }
+        do {
+            try await Task.detached { try client.forgetLogin(id: id, target: target) }.value
+        } catch {
+            errorMessage = error.localizedDescription
+        }
         await refresh()
     }
 

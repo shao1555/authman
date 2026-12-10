@@ -172,3 +172,15 @@ impl LogoutResult {
         self.skipped.is_none() && !self.remaining.has_session()
     }
 }
+
+/// A provider authman has seen logged in, with the targets it can log in to
+/// again (ADR 0005). Holds no account names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KnownLogin {
+    pub id: String,
+    pub name: String,
+    /// What a target is called, e.g. "Profile" or "Host".
+    pub target_kind: String,
+    /// Remembered targets. Empty: log in with the CLI's default.
+    pub targets: Vec<String>,
+}

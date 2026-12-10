@@ -12,7 +12,7 @@ Date: 2026-12-10 / Status: Accepted
 
 - **Secret values are never output or retained**: the **raw values** of access tokens, refresh tokens, API keys and private keys never appear, under any circumstances, in standard output, JSON output, error messages, logs, or the Helper App UI.
 - **Only metadata is handled**: what may be shown or output is limited to the provider name, status (`Active`, etc.), account identifiers (e-mail address or user name), tenant / profile names, expiry, and the paths of the files read.
-- **No telemetry or network connections of its own**: `authman` itself sends no telemetry, makes no auto-update connections and calls no external APIs. The only network traffic is what each CLI's official command does when run by `--verify` or `logout`.
+- **No telemetry or network connections of its own**: `authman` itself sends no telemetry, makes no auto-update connections and calls no external APIs. The only network traffic is what each CLI's official command does when run by `--verify`, `logout` or `login` (ADR 0005).
 - **The scope of reading and deleting is explicit**:
 
 | Target | Access path | Record / output |
@@ -20,6 +20,7 @@ Date: 2026-12-10 / Status: Accepted
 | Each CLI's local credential files / caches | Read by `authman-core` to determine status (metadata extraction only) | Token values are discarded immediately, even in memory, and never appear in logs, JSON or the UI |
 | OS keychain / Credential Manager | Through the official CLI commands, or an existence check only | Secret values are not retrieved, as a rule |
 | Each CLI's official `logout` / `revoke` commands | Run by `authman` as child processes (only when `logout` is explicitly run) | Only the command run, its exit code and success are recorded (raw output is suppressed by default, as stdout may contain tokens) |
+| `known-logins.json` (ADR 0005) | Written by `authman-core` when a login is seen; mode `0600` | Provider ids and login targets (profile, host, registry) only: no account names, URLs of SSO portals or tokens |
 | File deletion with `--force-local` | Only with the explicit option, limited to the token files the provider defines | Only the paths of the deleted files are shown (can be checked in advance with `--dry-run`) |
 
 ## Alternatives not taken

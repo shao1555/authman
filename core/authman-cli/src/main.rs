@@ -21,6 +21,9 @@ enum Cmd {
     Status(StatusArgs),
     /// Log out with each CLI's official logout command.
     Logout(LogoutArgs),
+    /// Log in again with the official command, in this terminal. Without
+    /// arguments, list the logins authman has seen.
+    Login(LoginArgs),
     /// List the supported providers.
     Providers {
         #[arg(long)]
@@ -63,18 +66,39 @@ struct LogoutArgs {
     json: bool,
 }
 
+#[derive(Args)]
+struct LoginArgs {
+    /// Provider id (see `authman login` for the ones authman has seen).
+    provider: Option<String>,
+    /// Profile, host or registry, as listed by `authman login`.
+    target: Option<String>,
+    /// Print the command and do nothing.
+    #[arg(long, short = 'n')]
+    dry_run: bool,
+    /// Remove the provider (or only the target) from the list instead.
+    #[arg(long, conflicts_with = "dry_run")]
+    forget: bool,
+    /// Print JSON (list only).
+    #[arg(long)]
+    json: bool,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let app = Authman::new();
     match cli.command.unwrap_or(Cmd::Status(StatusArgs::default())) {
         Cmd::Status(a) => status(&app, &a),
         Cmd::Logout(a) => logout(&app, &a),
+        Cmd::Login(a) => login(&app, &a),
         Cmd::Providers { json } => providers(&app, json),
     }
 }
 
 fn status(app: &Authman, a: &StatusArgs) -> ExitCode {
     let reports = app.status(StatusOptions { verify: a.verify });
+    if let Err(e) = app.remember(&reports) {
+        eprintln!("warning: could not update the list of seen logins: {e}");
+    }
     if a.json {
         print_json(&reports);
         return ExitCode::SUCCESS;
@@ -139,6 +163,67 @@ fn logout(app: &Authman, a: &LogoutArgs) -> ExitCode {
         print_results(&results, a.force_local);
     }
     if results.iter().all(LogoutResult::success) { ExitCode::SUCCESS } else { ExitCode::from(1) }
+}
+
+fn login(app: &Authman, a: &LoginArgs) -> ExitCode {
+    let Some(id) = &a.provider else {
+        let known = match app.known_logins() {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        if a.json {
+            print_json(&known);
+        } else if known.is_empty() {
+            println!("authman has not seen any login yet. Logins appear here after `authman status` finds them.");
+        } else {
+            for k in &known {
+                println!("{:<12} {}", k.id, k.name);
+                for t in &k.targets {
+                    println!("  {} {t}", k.target_kind.to_lowercase());
+                }
+            }
+            println!("\nRun `authman login <provider> [target]` to log in again.");
+        }
+        return ExitCode::SUCCESS;
+    };
+
+    let target = a.target.as_deref();
+    if a.forget {
+        return match app.forget(id, target) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => {
+                eprintln!("error: not in the list");
+                ExitCode::from(1)
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    let cmd = match app.login_command(id, target) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if a.dry_run {
+        println!("{cmd}");
+        return ExitCode::SUCCESS;
+    }
+    eprintln!("running: {cmd}");
+    match app.run_interactive(&cmd) {
+        Ok(Some(0)) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code.and_then(|c| u8::try_from(c).ok()).filter(|c| *c != 0).unwrap_or(1)),
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::from(2)
+        }
+    }
 }
 
 fn providers(app: &Authman, json: bool) -> ExitCode {

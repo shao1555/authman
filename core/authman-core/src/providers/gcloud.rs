@@ -95,6 +95,10 @@ impl Provider for Gcloud {
         })
     }
 
+    fn login_command(&self, _target: Option<&str>) -> CommandSpec {
+        CommandSpec::new("gcloud", ["auth", "login"])
+    }
+
     fn logout_commands(&self, _env: &Env, _sessions: &[Session]) -> Vec<CommandSpec> {
         vec![CommandSpec::new("gcloud", ["auth", "revoke", "--all", "--quiet"])]
     }
@@ -148,6 +152,10 @@ impl Provider for GcloudAdc {
         }
         d.notes.extend(super::env_var_notes(env, &["GOOGLE_APPLICATION_CREDENTIALS"]));
         Ok(d)
+    }
+
+    fn login_command(&self, _target: Option<&str>) -> CommandSpec {
+        CommandSpec::new("gcloud", ["auth", "application-default", "login"])
     }
 
     fn logout_commands(&self, _env: &Env, _sessions: &[Session]) -> Vec<CommandSpec> {

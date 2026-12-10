@@ -91,6 +91,20 @@ impl Env {
         self.dir_from_var("XDG_CONFIG_HOME", ".config")
     }
 
+    /// Where authman keeps its own state (ADR 0005): `$AUTHMAN_STATE_DIR`, or
+    /// `~/Library/Application Support/authman` on macOS, or
+    /// `$XDG_STATE_HOME/authman` (`~/.local/state/authman`) elsewhere.
+    pub fn state_dir(&self) -> PathBuf {
+        if let Some(d) = self.var("AUTHMAN_STATE_DIR") {
+            return self.expand(d);
+        }
+        if cfg!(target_os = "macos") {
+            self.home.join("Library/Application Support/authman")
+        } else {
+            self.dir_from_var("XDG_STATE_HOME", ".local/state").join("authman")
+        }
+    }
+
     fn expand(&self, v: &str) -> PathBuf {
         match v.strip_prefix("~/") {
             Some(rest) => self.home.join(rest),

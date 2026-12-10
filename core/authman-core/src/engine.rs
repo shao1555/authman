@@ -11,7 +11,8 @@ use std::time::Duration;
 use wait_timeout::ChildExt;
 
 use crate::env::Env;
-use crate::model::{CommandSpec, LogoutPlan, LogoutResult, ProviderReport, Status, StepResult};
+use crate::known::{KnownLogins, valid_target};
+use crate::model::{CommandSpec, KnownLogin, LogoutPlan, LogoutResult, ProviderReport, Status, StepResult};
 use crate::provider::{Provider, VerifyCheck};
 use crate::providers;
 
@@ -209,6 +210,85 @@ impl Authman {
                 }
             })
             .collect()
+    }
+
+    /// The file listing logins authman has seen (ADR 0005).
+    pub fn known_logins_path(&self) -> PathBuf {
+        KnownLogins::path(&self.env.state_dir())
+    }
+
+    /// Remember the providers with sessions in `reports`, and their login
+    /// targets. Only sessions found in local files count, not `--verify`.
+    /// The file is written only when something new was seen.
+    pub fn remember(&self, reports: &[ProviderReport]) -> Result<(), String> {
+        let path = self.known_logins_path();
+        let mut known = KnownLogins::load(&path)?;
+        let mut changed = false;
+        for r in reports.iter().filter(|r| !r.sessions.is_empty()) {
+            if let Some(p) = self.provider(&r.id) {
+                changed |= known.add(p.id(), p.login_targets(&self.env, &r.sessions));
+            }
+        }
+        if changed {
+            known.save(&path).map_err(|e| format!("cannot write {}: {}", path.display(), e.kind()))?;
+        }
+        Ok(())
+    }
+
+    /// Logins authman has seen, in provider order.
+    pub fn known_logins(&self) -> Result<Vec<KnownLogin>, String> {
+        let known = KnownLogins::load(&self.known_logins_path())?;
+        Ok(self
+            .providers()
+            .filter_map(|p| {
+                let entry = known.get(p.id())?;
+                Some(KnownLogin {
+                    id: p.id().into(),
+                    name: p.name().into(),
+                    target_kind: p.login_target_kind().into(),
+                    targets: entry.targets.iter().cloned().collect(),
+                })
+            })
+            .collect())
+    }
+
+    /// The official login command for a remembered provider and target. Only
+    /// remembered targets are accepted, so callers cannot pass arbitrary
+    /// arguments to the CLI.
+    pub fn login_command(&self, id: &str, target: Option<&str>) -> Result<CommandSpec, String> {
+        let p = self.provider(id).ok_or_else(|| format!("unknown provider: {id}"))?;
+        let known = KnownLogins::load(&self.known_logins_path())?;
+        let entry = known.get(id).ok_or_else(|| format!("authman has not seen a login for {id}"))?;
+        if let Some(t) = target
+            && !(valid_target(t) && entry.targets.contains(t))
+        {
+            return Err(format!("authman has not seen {} `{t}` for {id}", p.login_target_kind().to_lowercase()));
+        }
+        Ok(p.login_command(target))
+    }
+
+    /// Forget one remembered target, or the whole provider when `None`.
+    pub fn forget(&self, id: &str, target: Option<&str>) -> Result<bool, String> {
+        let path = self.known_logins_path();
+        let mut known = KnownLogins::load(&path)?;
+        let removed = known.remove(id, target);
+        if removed {
+            known.save(&path).map_err(|e| format!("cannot write {}: {}", path.display(), e.kind()))?;
+        }
+        Ok(removed)
+    }
+
+    /// Run an interactive command (a login) attached to this terminal, with
+    /// the same search path as other commands. No timeout: the user is
+    /// answering prompts or approving in a browser.
+    pub fn run_interactive(&self, cmd: &CommandSpec) -> Result<Option<i32>, String> {
+        let bin = self.env.find_binary(&cmd.program).ok_or_else(|| format!("`{}` not found on PATH", cmd.program))?;
+        let mut command = Command::new(bin);
+        if let Ok(path) = std::env::join_paths(self.env.search_path()) {
+            command.env("PATH", path);
+        }
+        let status = command.args(&cmd.args).status().map_err(|e| format!("failed to start: {}", e.kind()))?;
+        Ok(status.code())
     }
 
     /// Run a command with stdin closed. Its stderr is discarded and stdout is

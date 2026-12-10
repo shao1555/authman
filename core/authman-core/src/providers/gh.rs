@@ -109,6 +109,22 @@ impl Provider for Gh {
         Some(VerifySpec { command: CommandSpec::new("gh", ["auth", "status"]), check: VerifyCheck::ExitCode })
     }
 
+    fn login_target_kind(&self) -> &'static str {
+        "Host"
+    }
+
+    fn login_targets(&self, _env: &Env, sessions: &[Session]) -> Vec<String> {
+        sessions.iter().filter_map(|s| s.scope.clone()).collect()
+    }
+
+    fn login_command(&self, target: Option<&str>) -> CommandSpec {
+        let mut args: Vec<&str> = vec!["auth", "login"];
+        if let Some(t) = target {
+            args.extend(["--hostname", t]);
+        }
+        CommandSpec::new("gh", args)
+    }
+
     fn logout_commands(&self, _env: &Env, sessions: &[Session]) -> Vec<CommandSpec> {
         sessions
             .iter()

@@ -70,6 +70,18 @@ struct MenuContentView: View {
 
     @ViewBuilder
     private var loggedOutSection: some View {
+        if !model.loginCandidates.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Log in again").font(.caption.bold()).foregroundStyle(.secondary)
+                ForEach(model.loginCandidates, id: \.id) { known in
+                    LoginRow(known: known, disabled: model.isBusy) { target in
+                        Task { await model.login(id: known.id, target: target) }
+                    } onForget: { target in
+                        Task { await model.forget(id: known.id, target: target) }
+                    }
+                }
+            }
+        }
         if !model.loggedOut.isEmpty {
             DisclosureGroup(isExpanded: $showLoggedOut) {
                 Text(model.loggedOut.map(\.id).joined(separator: ", "))
@@ -125,6 +137,11 @@ struct MenuContentView: View {
             .disabled(model.isBusy)
             Spacer()
             Menu {
+                Picker("Open Logins In", selection: $model.terminal) {
+                    ForEach(TerminalApp.allCases.filter(\.isInstalled)) { app in
+                        Text(app.label).tag(app)
+                    }
+                }
                 Toggle("Launch at Login", isOn: Binding(
                     get: { model.launchAtLogin },
                     set: { model.setLaunchAtLogin($0) }
@@ -220,5 +237,53 @@ struct ProviderRow: View {
                     .disabled(disabled)
             }
         }
+    }
+}
+
+/// A provider seen logged in before. "Log In" opens the official login
+/// command in a terminal; with targets (AWS profiles, gh hosts, ...) it is a
+/// menu of them.
+struct LoginRow: View {
+    let known: KnownLogin
+    let disabled: Bool
+    let onLogin: (String?) -> Void
+    let onForget: (String?) -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Circle().fill(Color.secondary).frame(width: 8, height: 8)
+            Text(known.name)
+            Spacer(minLength: 4)
+            if known.targets.isEmpty {
+                Menu {
+                    Button("Forget \(known.name)") { onForget(nil) }
+                } label: {
+                    Text("Log In")
+                } primaryAction: {
+                    onLogin(nil)
+                }
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(disabled)
+            } else {
+                Menu("Log In") {
+                    ForEach(known.targets, id: \.self) { target in
+                        Button("\(known.targetKind): \(target)") { onLogin(target) }
+                    }
+                    Divider()
+                    Menu("Forget") {
+                        ForEach(known.targets, id: \.self) { target in
+                            Button("\(known.targetKind): \(target)") { onForget(target) }
+                        }
+                        Divider()
+                        Button("All of \(known.name)") { onForget(nil) }
+                    }
+                }
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(disabled)
+            }
+        }
+        .help("Opens the CLI's own login command in \(TerminalApp.preferred.label)")
     }
 }
