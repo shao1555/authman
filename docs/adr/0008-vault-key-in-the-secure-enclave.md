@@ -28,16 +28,31 @@ Date: 2026-12-10 / Status: Proposed
   - Before a lock removes anything (ADR 0006), `authman-core` checks that the recipient it is about to use matches the enrollment record, that the record's signature is valid, and that the generation is the current one. If not, the lock stops before the vault is written, and the provider stays as it was.
   - The CLI locks only with a recipient it can verify this way. It never locks to a recipient given on the command line or found in a file other than the enrollment record.
   - After writing a vault, `authman-core` checks that its header names that recipient before removing the originals.
+- **The enrollment is anchored in protected state, not in itself** (stage 2):
+  - A signed record that carries its own verification key proves nothing. The trust anchor is a data-protection Keychain item in authman's access group (`<TeamID>.<bundle id>`), holding the signing public key, the recipient and the current key generation. Only binaries signed with authman's Team ID and listed in that group can read or change it, the standalone CLI included.
+  - Every destructive locker (the CLI and the Helper App) reads the anchor before step 1 of a lock (ADR 0006), and checks the enrollment record against it. If the anchor is missing, unreadable, or disagrees, the lock stops and the originals stay in place.
+  - The generation only moves forward. A record, list or segment from an older generation, even one validly signed, is refused unless it is a segment waiting to be re-encrypted (below).
+  - Acceptance tests replace the whole enrollment record with a validly self-signed one, and roll it back to an older, legitimately signed generation. Both must stop the lock with nothing removed.
+- **Every segment is committed to before originals are removed**:
+  - A signed destination list authorizes slots, not contents. Without more, the ciphertext for an approved slot could be swapped, and for opaque tokens (npm, Terraform) the account check below cannot tell.
+  - Each lock therefore records a commitment for its segment: the SHA-256 of the exact ciphertext, the provider, the key generation and the operation id. It goes into a ledger in the same protected Keychain item as the anchor, before any original is removed (ADR 0006, step 3).
+  - Locking runs without the user, so the commitment cannot need user presence. The trusted component is the signed authman binary: the ledger is protected by the access group, not by a signature that needs Touch ID.
+  - Unlock and recovery decrypt only segments whose hash, provider and generation match the ledger. Any other segment is reported and left alone.
+  - Stage 1 has no protected place for the ledger. It lives in the state directory, which a same-user attacker can rewrite; this is part of the stage-1 limit below.
 - **A signed destination list pins where a vault may write**:
   - Per provider, a list of the slots (ADR 0007) that its vault may restore to, signed with the signing key.
   - It is signed at the first lock of a provider (the first escrow), which therefore asks for approval once. A later lock that finds a slot not on the list (a new account, a new SSO cache file name pattern, a new registry) does not prompt: the record goes into the vault marked unapproved.
-  - On unlock, records whose slot is on the signed list are restored. Unapproved records are shown in the same dialog ("New destination: GitHub CLI, github.com / another account"), and restored only if the user approves; approving re-signs the list with the same authentication. A rejected record stays in the vault, and the provider is `Partly locked`.
+  - On unlock, records whose slot is on the signed list are restored. Unapproved records are shown for confirmation after decryption (next point), and restored only if the user approves; approving re-signs the list with the same authentication. A rejected record stays in the vault, and the provider is `Partly locked`.
+- **Unlocking has two steps when something is new**, because new destinations and accounts are known only after decrypting:
+  1. The system dialog authenticates for the named providers ("Unlock GitHub CLI"). Its text is fixed before decryption.
+  2. If the decrypted records hold a new destination or a new account, authman shows its own window listing them ("New account: GitHub CLI, <login> on github.com"), and asks to restore or keep them locked. Nothing is written until the user answers. Cancelling keeps every segment.
+  - The `LAContext` from step 1 stays valid until step 2 is answered, so approving needs no second Touch ID, and is invalidated afterwards.
   - Unlock refuses a vault whose list signature is invalid, and says so.
 - **The account inside a record is checked at unlock**:
   - The destination list cannot say where the content came from. A same-user attacker could lock their own credentials in place of the user's, so that after unlock the user works in the attacker's account.
   - authman already reads the account and host from credential files without using them (ADR 0002). At unlock, the Helper App applies the same detection to the decrypted records, before writing them back. It never runs the CLI (`gh auth status`, `aws sts get-caller-identity`), which would use the token over the network.
   - Accounts seen before are on a signed list of known accounts per provider, kept as keyed hashes: an HMAC with a key derived from the vault key, so the list does not name accounts in plaintext (ADR 0005), and it can be checked only after the user's approval.
-  - An account seen for the first time is shown in the unlock dialog, like an unapproved destination ("New account: GitHub CLI, <login> on github.com"). Approving adds it to the list.
+  - An account seen for the first time is shown in the confirmation window, like an unapproved destination. Approving adds it to the list.
   - **Limit:** the tokens of `npm`, `docker` and `terraform` do not name the account in the file. For them only the host or registry can be checked.
   - **Later: a managed allowlist.** An administrator can deliver the accounts allowed per provider through a managed preference (a configuration profile on macOS, an ADMX policy on Windows), for example an AWS SSO start URL or account id, an Entra tenant, a gcloud domain (`@example.com`) or a GitHub host. A record outside the list is not restored, or is restored with a warning, as the policy says. The same check can report in `status`, outside locking, when the machine is logged in to an account outside the policy.
 - **Only the Helper App decrypts**:
@@ -62,9 +77,9 @@ Date: 2026-12-10 / Status: Proposed
   - The README tells users to cancel any authman-looking dialog they did not just ask for. This is the defence against the look-alike dialogs described above until the key is bound to authman.
 - **Key storage in two stages, with key generations**:
   1. **Now (ad-hoc signing):** the key's `dataRepresentation` is stored in the state directory, mode `0600`. It is useless on another Mac and useless here without the user's approval. It can be used to show look-alike dialogs.
-     - **Limit of stage 1:** the enrollment record, the signing key and the vault key all live in the state directory, which the user (and so a same-user attacker) can write. An attacker can replace them all with their own, and authman would lock to the attacker's key. The checks above stop mistakes and stale state, not this. Stage 2 fixes it, because a replaced key cannot get into authman's access group.
+     - **Limit of stage 1:** the enrollment record, the commitment ledger, the signing key and the vault key all live in the state directory, which the user (and so a same-user attacker) can write. An attacker can replace them all with their own, and authman would lock to the attacker's key, or accept a swapped segment. The checks above stop mistakes and stale state, not this. Stage 2 fixes it with the anchor and ledger in authman's access group.
   2. **Once a Team ID is decided (Developer ID signing and notarization):** the key moves to the data-protection Keychain under the access group `<TeamID>.<bundle id>`, so only signed authman can use it, and no other process can even show its dialog.
-  - **Generations:** every vault records the generation of the key it was encrypted to. On the first unlock with a new key, authman re-encrypts the vaults it opens to the new key and deletes the old key once no vault uses it.
+  - **Generations:** every vault records the generation of the key it was encrypted to. On the first unlock with a new key, authman re-encrypts the segments it opens to the new key, records new commitments for them and deletes the old key once no vault uses it.
   - **Team ID and bundle ID:** changing either later (for example from a personal to a company Team ID) is the same migration. The Keychain binding should be introduced only after the signing identity is settled.
 - **A lost key is not recovered**:
   - Ways to lose it: a new Mac, an erased Secure Enclave, a deleted key file.
@@ -78,7 +93,8 @@ Date: 2026-12-10 / Status: Proposed
 | Signing key (private) | Inside the Secure Enclave, like the vault key. Used after user presence to sign the enrollment record, destination lists and known-account lists | Never exported |
 | Enrollment record, destination lists | Read by `authman-core` before every lock; written by the Helper App after approval | Recipient, generation, slots. No secrets |
 | Known-account lists | Read and written by the Helper App at unlock | Keyed hashes of accounts, never names |
-| `LAContext` approvals | One per user action, invalidated after it | The reason shown names the providers and, for CLI requests, the app the request came from. New destinations and accounts are listed in the same dialog |
+| Anchor and commitment ledger (stage 2) | A data-protection Keychain item in authman's access group; read before every lock and unlock, written on enrollment and on each lock | Signing public key, recipient, generation, and per segment: hash, provider, generation, operation id. No secrets |
+| `LAContext` approvals | One per user action, invalidated after it, including the confirmation of new destinations and accounts | The reason shown names the providers and, for CLI requests, the app the request came from. New destinations and accounts are listed in authman's own window after decryption |
 | CLI ↔ Helper App channel | XPC, both ends checked by a per-role code-signing requirement: Team ID and identifier (stage 2) | Requests carry provider ids only; no secret ever goes to the CLI |
 
 ## Alternatives not taken

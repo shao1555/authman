@@ -53,24 +53,31 @@ Date: 2026-12-10 / Status: Proposed
   - Forget is refused for a locked provider, as for one still logged in.
 - **No credential is ever lost by locking or unlocking**:
   - **One operation per provider at a time.** Lock, unlock and discard take an exclusive lock on `vault/<provider>.lock`, whether they run in the CLI or the Helper App. Each step is recorded in a journal, `vault/<provider>.state`, written atomically before the step runs. The steps are `locking`, `vault-committed`, `locked`, `unlocking` and `restored`.
+  - **A provider's vault is a set of segments, never rewritten.** Each lock writes a new segment, `vault/<provider>/<sequence>.age`, holding only what that lock took. A committed segment is never replaced or rewritten. It is deleted only when every record in it has been restored, or replaced by a newer copy of the same merge unit that has been restored. Appending needs only the public key, so a lock never needs the decryption key to keep earlier items.
+  - **Every segment is committed to before anything is removed** (ADR 0008): its hash, provider, key generation and operation id go into protected state, and unlock and recovery refuse a segment that is not there.
   - **Lock:** in this order:
     1. Check the recipient and its generation against the enrolled key (ADR 0008). On a mismatch, stop and leave everything in place.
     2. Take a consistent snapshot of every item (ADR 0007). Defer the lock if that is not possible, for example while a CLI is writing its database.
-    3. Write the vault through a temporary file, with `fsync` and rename, mode `0600` in a `0700` directory. Journal: `vault-committed`.
-    4. Remove each original, but only after confirming that it is unchanged since the snapshot. If it changed (a token refresh, a new login), take a new snapshot and repeat, or defer.
+    3. Write a new segment through a temporary file, with `fsync` and rename, mode `0600` in a `0700` directory, and record its commitment (ADR 0008). Journal: `vault-committed`.
+    4. Remove each original, but only after confirming that it is unchanged since the snapshot. If it changed (a token refresh, a new login), leave it in place, and let the retry snapshot it into another new segment (step 2). Earlier segments stay as they are, so items already removed are never dropped.
     5. Confirm by detection that nothing usable remains. Journal: `locked`.
   - **Recovery:** an operation found in an intermediate step (after a crash, or an earlier failure) is finished or reported, never assumed.
-    - `vault-committed` with originals still present is `Partly locked`, and the next lock resumes at step 4.
+    - `vault-committed` with originals still present is `Partly locked`, and the next lock resumes at step 4. An original that changed since its segment was written is locked into a new segment.
     - `unlocking` resumes the restore from the vault, which still exists.
   - **Unlock:** in this order:
-    1. Decrypt in memory and verify the payload: the destination list's signature, each record's slot, and the account in each record (ADR 0008). New destinations and accounts are shown in the same dialog for approval.
-    2. Restore every approved item to its destination, merging with anything written while locked (next point).
-    3. Journal: `restored`.
-    4. Delete the vault only after all items are back. Records the user did not approve stay in the vault, and the provider is `Partly locked`.
+    1. Authenticate for the named providers (Touch ID or the login password), then decrypt every committed segment in memory, oldest first. A newer segment's copy of a merge unit replaces an older one.
+    2. Verify the payload: each segment's commitment, the destination list's signature, each record's slot, and the account in each record (ADR 0008).
+    3. If there are new destinations or accounts, ask the user to confirm them in authman's own window, which lists them. Nothing is written before this answer. Cancelling here keeps every segment, and the provider stays locked.
+    4. Restore every approved item to its destination, merging with anything written while locked (next point). Each restore is verified (for Keychain items, the ACL read-back in ADR 0007).
+    5. Journal: `restored`, only when every approved item is back and verified.
+    6. Delete segments only once all their records are restored or replaced. Records the user did not approve, and records whose restore failed verification, stay in the vault, and the provider is `Partly locked`.
 
     A cancelled or failed authentication changes nothing.
   - **Acceptance tests:**
     - Interrupt a lock after the vault rename and after each removal, then run `status` and lock again. Expect `Partly locked`, then `Locked`, with no credential lost.
+    - Lock A and B, remove A, change B, crash, then lock again and unlock. Expect A and the changed B both back.
+    - Start a gcloud write just as a lock checks for open files and renames the database. Expect the committed update to be either in the vault or in the new database, never lost.
+    - Restore a Keychain item whose ACL read-back differs. Expect the item removed again, the record kept, and `Partly locked`.
     - Interrupt an unlock after each restore. Expect the next unlock to finish it.
 - **Logins made while locked are merged, per account**: the user may log in again while a provider is locked.
   - Each store has a merge unit, defined in ADR 0007: a file, an account's row, a cache entry, a host, or a Keychain item.
@@ -88,7 +95,7 @@ Date: 2026-12-10 / Status: Proposed
 | Target | Access path | Record / output |
 |---|---|---|
 | Credentials being locked or unlocked | Read and written by `authman-core` (files, entries) or through `security` and credential helpers (ADR 0007). Held in memory only for the operation, then zeroed | Values never appear in output, logs or the UI (ADR 0003). The vault holds them only encrypted |
-| Vault files (`vault/<provider>.age`) and their journals and signed destination lists | Written on lock; decrypted on unlock by the Helper App after user presence (ADR 0008) | Encrypted payload. Outside the encryption: the provider id, the key generation, the lock time, the journal step, and the signed destination list (ADR 0008), which names paths and Keychain services, not values |
+| Vault segments (`vault/<provider>/<sequence>.age`) and their journals, commitments and signed destination lists | Written on lock; decrypted on unlock by the Helper App after user presence (ADR 0008) | Encrypted payload. Outside the encryption: the provider id, the key generation, the lock time, the journal step, and the signed destination list (ADR 0008), which names paths and Keychain services, not values |
 | Item names inside the vault (paths, Keychain service and account) | Encrypted with the values | Not visible while locked, so no account names are stored in plaintext (ADR 0005) |
 
 ## Alternatives not taken

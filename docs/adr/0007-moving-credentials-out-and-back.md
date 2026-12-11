@@ -27,7 +27,13 @@ Date: 2026-12-10 / Status: Proposed
 - **Every item is snapshotted consistently, and removed only if unchanged**:
   - A file is read once into memory, and its size, modification time, inode and hash are recorded.
   - Just before removal, authman renames the original aside and checks that it still matches. If it differs (a token refresh, a new login), it is put back, and the lock takes a new snapshot or is deferred (ADR 0006).
-  - **SQLite** databases (gcloud) are copied with SQLite's backup API inside a read transaction, never by copying the database and `-wal` files separately. If the database is busy, or another process has it open (checked through the process list before and after), the lock is deferred. A database is removed only after the snapshot is confirmed current: SQLite's `data_version` is unchanged and nothing has the file open.
+  - **SQLite** databases (gcloud) are never copied file by file. Observing that nobody writes is not enough, because a writer can open or commit between the last check and the removal. authman excludes writers for the whole interval instead:
+    1. Open the database and take SQLite's write lock (`BEGIN IMMEDIATE`; `BEGIN EXCLUSIVE` in rollback-journal mode). No other process can commit until authman releases it. If the lock cannot be taken within a short time, defer.
+    2. While holding it, rename the database and its `-wal`, `-shm` and `-journal` files into authman's private directory. A process that opens the path from now on gets a new, empty database, which counts as a login made while locked.
+    3. Still holding it, check that no other process has the renamed files open. Only processes that opened them before step 2 can, and none can start now. If one has, rename them back (or, if a new database already exists at the path, keep them aside and report `Partly locked`), release, and defer.
+    4. Copy the database with SQLite's backup API on the same connection, write the segment (ADR 0006), release, and delete the renamed files.
+
+    A writer therefore either commits before step 1, and its update is in the snapshot, or it is shut out until the files are gone from the path. If the platform cannot report open files reliably, destructive locking of SQLite stores is deferred while any process of that CLI runs.
 - **Three ways to move credentials, chosen per provider:**
   - **Files**: the provider lists files and directories. Locking moves their contents into the vault and removes them; unlocking writes them back through a temporary file and rename, with their original mode.
     - Directories are archived whole.
@@ -48,7 +54,12 @@ Date: 2026-12-10 / Status: Proposed
 
       This is the shape `security add-generic-password` creates; `gh` and Claude Code items have it. authman reads the ACL without values, as `authman audit --keychain` does (ADR 0009, #4).
     - **Any other shape stays in place.** The provider is reported `Partly locked`, naming the items. Examples: an item that trusts a specific binary (Copilot CLI, Codex), or one with extra trusted applications.
-    - After recreating an item, authman reads its ACL back and compares it with the original. A difference is reported; the credential stays restored.
+    - After recreating an item, authman reads its ACL back and compares it with the original. **A mismatch is contained, not accepted**:
+      - authman deletes the item it just created, so no credential stays in place with a different (possibly broader) access list;
+      - its record stays in the vault, the journal does not reach `restored`, and no segment holding it is deleted;
+      - the provider is reported `Partly locked`, with the item and the restore marked incomplete.
+
+      If the item cannot be deleted either, authman says so at once, naming the item, and keeps the record.
   - **A credential helper's own protocol** (`get`, `store`, `erase`): used where the item belongs to a helper.
     - Docker's `credsStore` and `credHelpers`.
     - Git Credential Manager.
